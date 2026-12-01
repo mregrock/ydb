@@ -8,6 +8,8 @@
 #include <util/generic/string.h>
 #include <util/random/fast.h>
 
+#include <bitset>
+
 namespace NKikimr {
 namespace NSchLab {
 
@@ -40,6 +42,10 @@ struct TGateRecord {
 
 struct TOwnerRecord {
     TVector<TGateRecord> Gates;
+    // Zero keeps internal queues outside VDisk disk-time accounting.
+    ui32 IoWeightPerMille = 0;
+    double VirtualRuntime = 0;
+    bool HadDemand = false;
 };
 
 // Single-threaded. Registered CBS queues and state are managed by the scheduler.
@@ -64,6 +70,10 @@ class TScheduler {
     ui64 TotalWeight = 0;
     ui32 FirstEmptyCbs = 0;
     TVector<TOwnerRecord> Owners;
+    ui32 IoWeightReduction = 0;
+    double OwnerVirtualTime = 0;
+    ui32 DispatchWeight = 0;
+    ui32 HighestDispatchWeight = 0;
     ui64 NextJobId = 0;
     TVector<TIntrusivePtr<TJob>> EdfJobs;
     TReallyFastRng32 Rng;
@@ -75,7 +85,6 @@ class TScheduler {
 
     double Uact = 0;
 
-    bool HasAtLeastOneJob = true;
 
 public:
     TScheduler();
@@ -91,15 +100,29 @@ public:
     ui64 MakeNextJobId();
     void OnJobCostChange(TCbs *cbs, TIntrusivePtr<TJob> &job, ui64 timeNs, ui64 prevCost);
     // Borrowed until CompleteJob finishes or scheduler/queue is destroyed.
+    enum class EGateOrder { Deadline, Arrival };
     TJob* SelectJob(ui64 timeNs);
+    // For a multi-job batch, call BeginDispatch after enqueueing its requests.
+    TJob* SelectJobFromBatch(ui64 timeNs, EGateOrder order);
+    using TOwnerSet = std::bitset<256>;
+    // Include owners whose requests are at the device while their CBS queues
+    // are temporarily empty. Queue-only users can omit this snapshot.
+    void BeginDispatch(TOwnerSet inFlight);
     void UpdateTotalWeight();
+    // 1..1000 shares disk time between registered owners. Zero unregisters an owner.
+    void SetOwnerIoWeight(ui8 ownerIdx, ui32 weightPerMille);
+    ui32 GetOwnerIoWeight(ui8 ownerIdx) const {
+        return ownerIdx < Owners.size() && Owners[ownerIdx].IoWeightPerMille ? Owners[ownerIdx].IoWeightPerMille : 1000;
+    }
+    ui32 GetIoWeightReduction() const { return IoWeightReduction; }
+    bool HasFractionalOwners() const { return IoWeightReduction != 0; }
     void EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate);
     void CompleteJob(ui64 timeNs, TJob* job);
     void AddSchLogFrame(ui64 timeNs);
     void SchLogKeyframe(ui64 timeNs);
     void SchLogCbsKeyframeRecord(const TCbs &cbs);
     void OutputLog(IOutputStream &out);
-    bool IsEmpty();
+    bool IsEmpty() const { return NonEmptyCbs.empty(); }
 protected:
     ui32 NewCbs();
 };

@@ -99,6 +99,8 @@ struct TOwnerData {
 
     TIntrusivePtr<TLogReaderBase> LogReader;
     TIntrusivePtr<TOwnerInflight> InFlight;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ScheduledCostNs;
+    ui64 LastIoDispatchCycles = 0;
 
     bool OnQuarantine = false;
     ui64 LastShredGeneration = 0;
@@ -245,6 +247,8 @@ struct TOwnerData {
         WriteThroughput = NMetrics::TDecayingAverageValue<ui64, NMetrics::DurationPerMinute, NMetrics::DurationPerSecond>();
         VDiskSlotId = 0;
         GroupSizeInUnits = 0;
+        ScheduledCostNs.Reset();
+        LastIoDispatchCycles = 0;
 
         if (!quarantine) {
             LogReader.Reset();

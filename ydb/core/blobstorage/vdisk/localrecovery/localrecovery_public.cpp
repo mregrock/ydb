@@ -706,6 +706,7 @@ namespace NKikimr {
             auto ev = std::make_unique<NPDisk::TEvYardInit>(Config->BaseInfo.InitOwnerRound, SelfVDiskId,
                 Config->BaseInfo.PDiskGuid, SkeletonId, SkeletonFrontId,
                 Config->BaseInfo.VDiskSlotId, Config->GroupSizeInUnits);
+            ev->IoWeightPerMille = Config->IoWeightPerMille;
             auto handle = std::make_unique<IEventHandle>(Config->BaseInfo.PDiskActorID, SelfId(), ev.release(),
                 IEventHandle::FlagTrackDelivery);
             if (yardInitDelay != TDuration::Zero()) {

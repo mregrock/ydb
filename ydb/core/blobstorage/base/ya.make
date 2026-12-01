@@ -25,6 +25,7 @@ SRCS(
     blobstorage_host_record.cpp
     blobstorage_host_record.h
     pdisk_filter.h
+    pdisk_io_share.h
     storage_pool_pile_override.cpp
     infer_pdisk_slot_count_settings.h
     blobstorage_oos_defs.h

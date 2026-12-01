@@ -593,6 +593,7 @@ public:
     const TBlobStorageGroupType Type;
     // the size to match PDisk.SlotSizeInUnits
     ui32 GroupSizeInUnits;
+    ui32 IoWeightPerMille = 1000;
     // virtual group BlobDepot tablet id
     std::optional<ui64> BlobDepotId;
     // assimilating group id

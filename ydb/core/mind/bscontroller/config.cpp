@@ -4,6 +4,7 @@
 #include "table_merger.h"
 
 #include <ydb/core/blobstorage/base/data_center_states.h>
+#include <ydb/core/blobstorage/base/pdisk_io_share.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
@@ -82,8 +83,7 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            // Resend slot records when pool overrides may have changed or the group was resized. Donors
-            // retain their own generation and receive the new size through the slot record.
+            // Donors keep their generation and receive resource updates through their slot records.
             void PublishVDiskSettings() {
                 THashSet<TGroupId> groups;
                 const auto& storagePoolGroups = State.StoragePoolGroups.Get();
@@ -95,7 +95,8 @@ namespace NKikimr::NBsController {
                 }
                 for (auto&& [base, overlay] : State.Groups.Diff()) {
                     if (base && overlay->second && (base->second->StoragePoolId != overlay->second->StoragePoolId ||
-                            base->second->GroupSizeInUnits != overlay->second->GroupSizeInUnits)) {
+                            base->second->GroupSizeInUnits != overlay->second->GroupSizeInUnits ||
+                            base->second->IoWeightPerMille != overlay->second->IoWeightPerMille)) {
                         groups.insert(overlay->first);
                     }
                 }
@@ -251,9 +252,7 @@ namespace NKikimr::NBsController {
 
                 if (const TGroupInfo *group = State.Groups.Find(vslotInfo.GroupId); group && mood != TMood::Delete) {
                     const TStoragePoolInfo& pool = State.StoragePools.Get().at(group->StoragePoolId);
-                    item.SetStoragePoolName(pool.Name);
-                    item.SetGroupSizeInUnits(group->GroupSizeInUnits);
-                    pool.FillVDiskOverrides(&item);
+                    pool.FillVDiskSettings(&item, *group);
 
                     const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
                         if (const TVSlotInfo *vslot = State.VSlots.Find(vslotId)) {
@@ -1241,6 +1240,8 @@ namespace NKikimr::NBsController {
             const TGroupInfo *group = Groups.Find(mutableSlot->GroupId);
             Y_ABORT_UNLESS(group);
             pdisk->NumActiveDynamicSlots -= pdisk->GetOwnerWeight(group->GroupSizeInUnits);
+            pdisk->IoWeightReduction -= TPDiskIoShare::FullWeight - group->IoWeightPerMille;
+            --pdisk->NumLiveVSlots;
 
             if (UncommittedVSlots.erase(vslotId)) {
                 const ui32 erased = pdisk->VSlotsOnPDisk.erase(vslotId.VSlotId);
@@ -1723,6 +1724,7 @@ namespace NKikimr::NBsController {
             if (group.DDisk) {
                 pb->SetDDisk(true);
             }
+            pb->SetIoWeightPerMille(group.IoWeightPerMille);
             if (group.GroupSizeInUnits != 0) {
                 pb->SetGroupSizeInUnits(group.GroupSizeInUnits);
             }
@@ -1870,6 +1872,11 @@ namespace NKikimr::NBsController {
 
             if (groupInfo.BridgeGroupInfo) {
                 group->MergeFrom(*groupInfo.BridgeGroupInfo);
+            }
+            if (groupInfo.IoWeightPerMille != 1000) {
+                group->SetIoWeightPerMille(groupInfo.IoWeightPerMille);
+            } else {
+                group->ClearIoWeightPerMille();
             }
             if (groupInfo.BridgeProxyGroupId) {
                 groupInfo.BridgeProxyGroupId->CopyToProto(group, &NKikimrBlobStorage::TGroupInfo::SetBridgeProxyGroupId);

@@ -20,6 +20,25 @@ struct TTestClock final : ITimeProvider {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TBlobStorageCostTrackerTest) {
+    Y_UNIT_TEST(WeightedDiskTimeAccountsForVacantSlots) {
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TBsCostTracker tracker(TBlobStorageGroupType::ErasureNone, NPDisk::DEVICE_TYPE_ROT, counters, {});
+        auto group = counters->FindSubgroup("subsystem", "advancedCost");
+        auto available = group->FindCounter("DiskTimeAvailableCtr");
+        auto fairShare = group->FindCounter("DiskTimeFairShareNs");
+        tracker.UpdatePDiskParameters(1, 1);
+        const ui64 total = available->Val();
+        UNIT_ASSERT_GT(total, 0u);
+        tracker.UpdatePDiskParameters(2, 3, {500, 500});
+        UNIT_ASSERT_VALUES_EQUAL(available->Val(), total / 3);
+        UNIT_ASSERT_VALUES_EQUAL(fairShare->Val(), total / 5);
+        tracker.UpdatePDiskParameters(2, 2, {1000, 500});
+        UNIT_ASSERT_VALUES_EQUAL(available->Val(), total * 2 / 3);
+        UNIT_ASSERT_VALUES_EQUAL(fairShare->Val(), available->Val());
+        tracker.UpdatePDiskParameters(2, 1, {500, 500});
+        UNIT_ASSERT_VALUES_EQUAL(fairShare->Val(), total);
+    }
+
     Y_UNIT_TEST(PublishesBurstDurationsAcrossIdlePolls) {
         const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
         clock->Time = TInstant::Seconds(10);

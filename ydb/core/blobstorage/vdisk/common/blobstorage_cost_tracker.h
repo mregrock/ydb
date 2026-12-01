@@ -8,6 +8,7 @@
 #include "vdisk_performance_params.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/pdisk_io_share.h>
 #include <ydb/library/lockfree_bucket/light_bucket.h>
 
 #include <concepts>
@@ -347,7 +348,7 @@ public:
     }
 
     void CountRequest(ui64 cost);
-    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount);
+    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, TPDiskIoShare ioShare = {});
     void PublishBurstCounters();
 
 public:

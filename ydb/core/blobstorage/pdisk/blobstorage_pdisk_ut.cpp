@@ -4759,6 +4759,50 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         UNIT_ASSERT_VALUES_EQUAL(state.GetUserChunkPoolSize(), 0);
     }
 
+    Y_UNIT_TEST(FractionalIoWeightWithNoopWithoutResizing) {
+        TActorTestContext testCtx({.DiskSize = 1_GB, .ChunkSize = 1_MB});
+        testCtx.SafeRunOnPDisk([](NPDisk::TPDisk* pdisk) {
+            pdisk->UseNoopSchedulerHDD = 1;
+            pdisk->UseNoopSchedulerSSD = 1;
+        });
+        TVDiskMock vdisk(&testCtx, true);
+        vdisk.InitFull(2);
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+        auto checkSpace = [&] {
+            return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
+                new NPDisk::TEvCheckSpace(owner, round), NKikimrProto::OK);
+        };
+        const ui32 quota = checkSpace()->TotalChunks;
+        const ui64 sysLogLsn = testCtx.SafeRunOnPDisk([](const NPDisk::TPDisk* pdisk) { return pdisk->SysLogLsn; });
+        UNIT_ASSERT_GT(quota, 0u);
+        for (ui32 weight : {500u, 250u, 1000u}) {
+            testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
+                new NPDisk::TEvYardResize(owner, round, std::nullopt, weight), NKikimrProto::OK);
+            const auto space = checkSpace();
+            UNIT_ASSERT_VALUES_EQUAL(space->TotalChunks, quota);
+            UNIT_ASSERT_VALUES_EQUAL(space->IoShare.OwnerWeight, weight);
+            UNIT_ASSERT_VALUES_EQUAL(space->IoShare.TotalWeightReduction, 1000 - weight);
+            testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
+                UNIT_ASSERT(pdisk->UseNoopSchedulerCached);
+                UNIT_ASSERT_VALUES_EQUAL(pdisk->BypassScheduler, weight == 1000);
+                UNIT_ASSERT_VALUES_EQUAL(pdisk->SysLogLsn, sysLogLsn);
+            });
+        }
+        // An explicitly requested size must be checkpointed, even when it is a retry of the same size.
+        testCtx.TestResponse<NPDisk::TEvYardResizeResult>(new NPDisk::TEvYardResize(owner, round, 2), NKikimrProto::OK);
+        testCtx.SafeRunOnPDisk([&](const NPDisk::TPDisk* pdisk) { UNIT_ASSERT_GT(pdisk->SysLogLsn, sysLogLsn); });
+
+        testCtx.RestartPDiskSync();
+        auto init = std::make_unique<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
+            testCtx.TestCtx.PDiskGuid, testCtx.Sender, TActorId{}, Max<ui32>(), 2);
+        init->IoWeightPerMille = 500;
+        const auto reinit = testCtx.TestResponse<NPDisk::TEvYardInitResult>(init.release(), NKikimrProto::OK);
+        const auto space = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
+            new NPDisk::TEvCheckSpace(reinit->PDiskParams->Owner, reinit->PDiskParams->OwnerRound), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(space->IoShare.OwnerWeight, 500u);
+    }
+
     Y_UNIT_TEST(ExpectedSlotSizeRestoresOwnerQuotasWhenDisabled) {
         TActorTestContext testCtx({.DiskSize = 1_GB, .ChunkSize = 1_MB});
         const ui32 chunkSize = testCtx.SafeRunOnPDisk([](const NPDisk::TPDisk* pdisk) {

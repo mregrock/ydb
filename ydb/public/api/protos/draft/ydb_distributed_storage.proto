@@ -337,6 +337,8 @@ message Group {
 
     // Present only for virtual groups and groups being decommissioned.
     VirtualGroupInfo virtual_group = 13;
+    // Relative share of PDisk time for each VDisk, when reported by the controller.
+    optional uint32 io_weight_per_mille = 14;
 }
 
 // Restrictions on fault domain placement of group VDisks. Location level keys

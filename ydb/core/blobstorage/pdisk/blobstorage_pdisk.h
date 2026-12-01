@@ -10,6 +10,7 @@
 #include <ydb/core/base/blobstorage_write_source.h>
 #include <ydb/core/blobstorage/base/vdisk_lsn.h>
 #include <ydb/core/blobstorage/base/blobstorage_vdiskid.h>
+#include <ydb/core/blobstorage/base/pdisk_io_share.h>
 #include <ydb/core/blobstorage/base/bufferwithgaps.h>
 #include <ydb/core/blobstorage/base/transparent.h>
 #include <ydb/core/blobstorage/base/batched_vec.h>
@@ -156,6 +157,7 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
     TActorId WhiteboardProxyId;
     ui32 SlotId;
     ui32 GroupSizeInUnits;
+    ui32 IoWeightPerMille = 1000;
     bool GetUringRouterClient = false; // if true, PDisk creates/shares an IUringRouterClient
     ui32 UringIdleSpinUs = 10; // used if this request creates the shared router
     bool UringDevNullMode = false; // all DDisk slots sharing this router must agree
@@ -197,6 +199,7 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
         str << " WhiteboardProxyId# " << record.WhiteboardProxyId;
         str << " SlotId# " << record.SlotId;
         str << " GroupSizeInUnits# " << record.GroupSizeInUnits;
+        str << " IoWeightPerMille# " << record.IoWeightPerMille;
         str << " GetUringRouterClient# " << record.GetUringRouterClient;
         str << " UringIdleSpinUs# " << record.UringIdleSpinUs;
         str << " UringDevNullMode# " << record.UringDevNullMode;
@@ -300,12 +303,14 @@ struct TEvYardInitResult : TEventLocal<TEvYardInitResult, TEvBlobStorage::EvYard
 struct TEvYardResize : TEventLocal<TEvYardResize, TEvBlobStorage::EvYardResize> {
     TOwner Owner;
     TOwnerRound OwnerRound;
-    ui32 GroupSizeInUnits;
+    std::optional<ui32> GroupSizeInUnits;
+    std::optional<ui32> IoWeightPerMille;
 
-    TEvYardResize(TOwner owner, TOwnerRound ownerRound, ui32 groupSizeInUnits)
+    TEvYardResize(TOwner owner, TOwnerRound ownerRound, std::optional<ui32> groupSizeInUnits, std::optional<ui32> ioWeightPerMille = {})
         : Owner(owner)
         , OwnerRound(ownerRound)
         , GroupSizeInUnits(groupSizeInUnits)
+        , IoWeightPerMille(ioWeightPerMille)
     {}
 
     TString ToString() const {
@@ -316,7 +321,12 @@ struct TEvYardResize : TEventLocal<TEvYardResize, TEvBlobStorage::EvYardResize> 
         TStringStream str;
         str << "{EvYardResize Owner# " << record.Owner;
         str << " OwnerRound# " << record.OwnerRound;
-        str << " GroupSizeInUnits# " << record.GroupSizeInUnits;
+        if (record.GroupSizeInUnits) {
+            str << " GroupSizeInUnits# " << *record.GroupSizeInUnits;
+        }
+        if (record.IoWeightPerMille) {
+            str << " IoWeightPerMille# " << *record.IoWeightPerMille;
+        }
         str << "}";
         return str.Str();
     }
@@ -1722,6 +1732,7 @@ struct TEvCheckSpaceResult : TEventLocal<TEvCheckSpaceResult, TEvBlobStorage::Ev
     ui32 TotalChunks; // contains OwnerQuota.HardLimit(owner), Total != Free + Used
     ui32 UsedChunks; // equals OwnerQuota.Used(owner) - a number of chunks allocated by requesting owner
     ui32 NumOwners; // number of registered PDisk owners (including VDisks and DDisks), not their weight
+    TPDiskIoShare IoShare;
     ui32 NumActiveSlots; // sum of VDisks weights - $ \sum_i{ceil(VSlot[i].GroupSizeInUnits / PDisk.SlotSizeInUnits)} $
     double NormalizedOccupancy = 0;
     double VDiskSlotUsage = 0;  // 100.0 * Owner.Used / Owner.LightYellowLimit

@@ -873,7 +873,7 @@ config:
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
     }
 
-    std::vector<ui32> GetGroups() {
+    NKikimrBlobStorage::TEvControllerSelectGroupsResult::TMatchingGroupList SelectGroups() {
         const TActorId& edge = Runtime->AllocateEdgeActor(Settings.ControllerNodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerSelectGroups>();
         auto& r = ev->Record;
@@ -883,8 +883,13 @@ config:
         Runtime->SendToPipe(TabletId, edge, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
         auto response = WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerSelectGroupsResult>(edge);
         auto& rr = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetStatus(), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(rr.MatchingGroupsSize(), 1);
-        const auto& mg = rr.GetMatchingGroups(0);
+        return std::move(*rr.MutableMatchingGroups(0));
+    }
+
+    std::vector<ui32> GetGroups() {
+        const auto mg = SelectGroups();
         std::vector<ui32> res;
         for (const auto& group : mg.GetGroups()) {
             res.push_back(group.GetGroupID());
@@ -944,7 +949,10 @@ config:
                 for (const auto& [vdiskId, vdiskActorId] : vdisks) {
                     dyn.PushBackActorId(vdiskActorId);
                 }
-                return new TBlobStorageGroupInfo(std::move(topology), std::move(dyn), "storage_pool", {}, NPDisk::DEVICE_TYPE_UNKNOWN, group.GetGroupSizeInUnits());
+                auto info = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dyn), "storage_pool",
+                    TMaybe<TKikimrScopeId>(), NPDisk::DEVICE_TYPE_UNKNOWN, group.GetGroupSizeInUnits());
+                info->IoWeightPerMille = group.HasIoWeightPerMille() ? group.GetIoWeightPerMille() : 1000;
+                return info;
             }
         }
         return nullptr;

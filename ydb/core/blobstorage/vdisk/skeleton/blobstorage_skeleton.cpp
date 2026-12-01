@@ -139,7 +139,10 @@ namespace NKikimr {
                          outOfSpaceFlags,
                          enableThrottlingReport ? std::make_optional(OverloadHandler ? OverloadHandler->IsThrottling() : false) : std::nullopt,
                          enableThrottlingReport ? std::make_optional(OverloadHandler ? OverloadHandler->GetThrottlingRate() : 0) : std::nullopt));
-            // repeat later
+        }
+
+        void UpdatePeriodicStats(const TActorContext& ctx) {
+            UpdateWhiteboard(ctx);
             ctx.Schedule(Config->StatsUpdateInterval, new TEvTimeToUpdateStats());
         }
 
@@ -209,6 +212,28 @@ namespace NKikimr {
 
         void ScheduleWakeupEmergencyPutQueue(const TActorContext &ctx) {
             ctx.Schedule(TDuration::MilliSeconds(50), new TEvWakeupEmergencyPutQueue());
+        }
+
+        void ApplyGroupResourceSettings(const TActorContext& ctx, bool reportSizeChange) {
+            if (!PDiskCtx) {
+                return;
+            }
+            std::optional<ui32> size;
+            std::optional<ui32> weight;
+            if (Config->GroupSizeInUnits != GInfo->GroupSizeInUnits) {
+                size = Config->GroupSizeInUnits = GInfo->GroupSizeInUnits;
+            }
+            if (Config->IoWeightPerMille != GInfo->IoWeightPerMille) {
+                weight = Config->IoWeightPerMille = GInfo->IoWeightPerMille;
+            }
+            if (size || weight) {
+                Y_VERIFY(PDiskCtx->Dsk);
+                ctx.Send(PDiskCtx->PDiskId, new NPDisk::TEvYardResize(PDiskCtx->Dsk->Owner,
+                    PDiskCtx->Dsk->OwnerRound, size, weight));
+            }
+            if (size && reportSizeChange) {
+                UpdateWhiteboard(ctx);
+            }
         }
 
         void Handle(NPDisk::TEvConfigureSchedulerResult::TPtr &ev, const TActorContext &ctx) {
@@ -2591,16 +2616,7 @@ namespace NKikimr {
                 return;
             }
 
-            if (Config->GroupSizeInUnits != GInfo->GroupSizeInUnits) {
-                Config->GroupSizeInUnits = GInfo->GroupSizeInUnits;
-                Y_VERIFY(PDiskCtx);
-                Y_VERIFY(PDiskCtx->Dsk);
-                ctx.Send(PDiskCtx->PDiskId,
-                    new NPDisk::TEvYardResize(
-                        PDiskCtx->Dsk->Owner,
-                        PDiskCtx->Dsk->OwnerRound,
-                        Config->GroupSizeInUnits));
-            }
+            ApplyGroupResourceSettings(ctx, false);
 
             // handle special case when donor disk starts and finds out that it has been wiped out
             if (ev->Get()->LsnMngr->GetOriginallyRecoveredLsn() == 0 && Config->BaseInfo.DonorMode) {
@@ -3220,27 +3236,13 @@ namespace NKikimr {
             return layouts ? std::optional(layouts->Durability) : std::nullopt;
         }
 
-        void ApplyGroupSizeInUnits(const TActorContext& ctx) {
-            if (PDiskCtx && Config->GroupSizeInUnits != GInfo->GroupSizeInUnits) {
-                Config->GroupSizeInUnits = GInfo->GroupSizeInUnits;
-                UpdateWhiteboard(ctx);
-
-                Y_VERIFY(PDiskCtx->Dsk);
-                ctx.Send(PDiskCtx->PDiskId,
-                    new NPDisk::TEvYardResize(
-                        PDiskCtx->Dsk->Owner,
-                        PDiskCtx->Dsk->OwnerRound,
-                        Config->GroupSizeInUnits));
-            }
-        }
-
         void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
 
             if (Config->BaseInfo.DonorMode && msg->NewVDiskId == SelfVDiskId &&
                     msg->NewInfo->GroupGeneration == GInfo->GroupGeneration) {
                 GInfo = msg->NewInfo;
-                ApplyGroupSizeInUnits(ctx);
+                ApplyGroupResourceSettings(ctx, true);
                 return;
             }
 
@@ -3263,7 +3265,7 @@ namespace NKikimr {
                 ctx.Send(LeaderParticipantId, ev->Get()->Clone());
             }
 
-            ApplyGroupSizeInUnits(ctx);
+            ApplyGroupResourceSettings(ctx, true);
 
             // clear VPatchCtx
             VPatchCtx = nullptr;
@@ -3367,7 +3369,7 @@ namespace NKikimr {
                 // An excluded realm must answer requests, but must not start recovery or background work.
                 SkeletonErrorState(ctx, TEvFrontRecoveryStatus::LocalRecoveryDone,
                     NKikimrWhiteboard::EVDiskState::LocalRecoveryError);
-                UpdateWhiteboard(ctx);
+                UpdatePeriodicStats(ctx);
                 return;
             }
             // generation independent self VDisk Id
@@ -3376,7 +3378,7 @@ namespace NKikimr {
             LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, Config, genIndSelfVDiskId, SelfId(),
                 *SkeletonFrontIDPtr, Arena));
             ActiveActors.Insert(LocalDbRecoveryID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
-            UpdateWhiteboard(ctx);
+            UpdatePeriodicStats(ctx);
         }
 
         void Handle(TEvents::TEvGone::TPtr &ev, const TActorContext &ctx) {
@@ -3788,7 +3790,7 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvLocalRecoveryDone, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvVDiskStatRequest, Handle)
-            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdateWhiteboard)
+            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdatePeriodicStats)
             HFunc(NPDisk::TEvCutLog, Handle)
             IgnoreFunc(TEvRecoveryLogCutDone)
             HFunc(TEvVGenerationChange, Handle)
@@ -3854,7 +3856,7 @@ namespace NKikimr {
             HFunc(TEvTakeHullSnapshot, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvVDiskStatRequest, Handle)
-            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdateWhiteboard)
+            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdatePeriodicStats)
             HFunc(TEvLocalStatus, Handle)
             HFunc(NPDisk::TEvCutLog, Handle)
             HFunc(TEvRecoveryLogCutDone, Handle)
@@ -3945,7 +3947,7 @@ namespace NKikimr {
             HFunc(TEvTakeHullSnapshot, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvVDiskStatRequest, Handle)
-            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdateWhiteboard)
+            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdatePeriodicStats)
             HFunc(TEvLocalStatus, Handle)
             HFunc(NPDisk::TEvCutLog, Handle)
             HFunc(TEvRecoveryLogCutDone, Handle)
@@ -3995,7 +3997,7 @@ namespace NKikimr {
             CFunc(TEvBlobStorage::EvWakeupEmergencyPutQueue, WakeupEmergencyPutQueue)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvVDiskStatRequest, Handle)
-            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdateWhiteboard)
+            CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdatePeriodicStats)
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             HFunc(TEvents::TEvGone, Handle)
             HFunc(TEvVGenerationChange, Handle)

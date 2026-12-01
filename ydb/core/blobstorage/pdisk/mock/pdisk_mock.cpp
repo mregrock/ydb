@@ -59,6 +59,7 @@ struct TPDiskMockState::TImpl {
         ui64 LastLsn = 0;
         ui32 Weight = 0;
         ui32 GroupSizeInUnits = 0;
+        ui32 IoWeightPerMille = TPDiskIoShare::FullWeight;
     };
 
     const ui32 NodeId;
@@ -739,6 +740,10 @@ public:
             {"marker", "PDM01"},
             {"msg", msg->ToString()});
         Y_VERIFY(msg->PDiskGuid == Impl.PDiskGuid, "PDiskGuid mismatch");
+        if (!TPDiskIoShare::IsValidWeight(msg->IoWeightPerMille)) {
+            Send(ev->Sender, new NPDisk::TEvYardInitResult(NKikimrProto::ERROR, TPDiskIoShare::InvalidWeightMessage));
+            return;
+        }
 
         // find matching owner or create a new one
         ui8 ownerId;
@@ -752,6 +757,7 @@ public:
             owner->CutLogId = ev->Get()->CutLogID;
             owner->Slain = false;
             owner->GroupSizeInUnits = ev->Get()->GroupSizeInUnits;
+            owner->IoWeightPerMille = msg->IoWeightPerMille;
             owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, Impl.SlotSizeInUnits);
 
             // drop data from any reserved chunks and return them to free pool
@@ -798,8 +804,17 @@ public:
 
         auto res = std::make_unique<NPDisk::TEvYardResizeResult>(NKikimrProto::OK, GetStatusFlags(), TString());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
-            owner->GroupSizeInUnits = msg->GroupSizeInUnits;
-            owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, Impl.SlotSizeInUnits);
+            if (msg->IoWeightPerMille && !TPDiskIoShare::IsValidWeight(*msg->IoWeightPerMille)) {
+                Send(ev->Sender, new NPDisk::TEvYardResizeResult(NKikimrProto::ERROR, {}, TPDiskIoShare::InvalidWeightMessage));
+                return;
+            }
+            if (msg->GroupSizeInUnits) {
+                owner->GroupSizeInUnits = *msg->GroupSizeInUnits;
+                owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, Impl.SlotSizeInUnits);
+            }
+            if (msg->IoWeightPerMille) {
+                owner->IoWeightPerMille = *msg->IoWeightPerMille;
+            }
         }
         Send(ev->Sender, res.release());
     }
@@ -1536,10 +1551,18 @@ public:
         auto *msg = ev->Get();
         auto res = std::make_unique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, GetStatusFlags(),
             Impl.GetNumFreeChunks(), Impl.TotalChunks, Impl.TotalChunks - Impl.GetNumFreeChunks(),
-            Impl.Owners.size(), 0u, Impl.ExpectedSlotCount, TString());
+            0u, 0u, Impl.ExpectedSlotCount, TString());
         res->NormalizedOccupancy = GetOccupancy();
         res->Headroom = GetSpaceHeadroom();
-        Impl.FindOwner(msg, res); // to ensure correct owner/round
+        if (const auto* owner = Impl.FindOwner(msg, res)) {
+            res->IoShare.OwnerWeight = owner->IoWeightPerMille;
+            for (const auto& [id, peer] : Impl.Owners) {
+                if (!peer.Slain) {
+                    ++res->NumOwners;
+                    res->IoShare.TotalWeightReduction += TPDiskIoShare::FullWeight - peer.IoWeightPerMille;
+                }
+            }
+        }
         Send(ev->Sender, res.release());
     }
 

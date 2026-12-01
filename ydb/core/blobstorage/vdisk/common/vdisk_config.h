@@ -241,6 +241,7 @@ namespace NKikimr {
         TControlWrapper SpaceReportPeriodSeconds = TControlWrapper(0, 0, 86400);
         bool UseActorSystemTimeInBSQueue = false;
         ui32 GroupSizeInUnits = 0;
+        ui32 IoWeightPerMille = 1000;
 
         ///////////// BALANCING SETTINGS ////////////////////
         bool BalancingEnableSend = false;

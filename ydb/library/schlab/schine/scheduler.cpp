@@ -140,7 +140,6 @@ void TScheduler::AddJob(TCbs *cbs, TIntrusivePtr<TJob> &job, ui8 ownerIdx, ui8 g
         const ui32 idx = cbs->CbsIdx;
         NonEmptyCbs.insert(std::lower_bound(NonEmptyCbs.begin(), NonEmptyCbs.end(), idx), idx);
     }
-    HasAtLeastOneJob = true;
 
     LWPROBE(AddJob, (ui32)ownerIdx * 1000 + (ui32)gateIdx, timeNs, cbs->JobsSize, cbs->JobsCost);
     if (wasEmpty) {
@@ -189,7 +188,68 @@ void TScheduler::OnJobCostChange(TCbs *cbs, TIntrusivePtr<TJob> &job, ui64 timeN
     }
 }
 
+void TScheduler::SetOwnerIoWeight(ui8 ownerIdx, ui32 weightPerMille) {
+    // Recovered owners may be removed before their first YardInit registers queues.
+    if (ownerIdx >= Owners.size()) {
+        return;
+    }
+    auto& owner = Owners[ownerIdx];
+    if (owner.IoWeightPerMille == weightPerMille) {
+        return;
+    }
+    if (weightPerMille && weightPerMille < 1000 && !HasFractionalOwners()) {
+        OwnerVirtualTime = 0;
+        for (auto& entry : Owners) {
+            entry.VirtualRuntime = 0;
+            entry.HadDemand = false;
+        }
+    }
+    // Keep only the outstanding service debt, converted to the new weight.
+    // Unregistering an owner also clears the debt before its ID is reused.
+    if (owner.IoWeightPerMille && weightPerMille) {
+        owner.VirtualRuntime = OwnerVirtualTime + Max(0.0, owner.VirtualRuntime - OwnerVirtualTime)
+            * owner.IoWeightPerMille / weightPerMille;
+    } else {
+        owner.VirtualRuntime = OwnerVirtualTime;
+        owner.HadDemand = false;
+    }
+    if (owner.IoWeightPerMille) {
+        IoWeightReduction -= 1000 - owner.IoWeightPerMille;
+    }
+    if (weightPerMille) {
+        IoWeightReduction += 1000 - weightPerMille;
+    }
+    owner.IoWeightPerMille = weightPerMille;
+}
+
+void TScheduler::BeginDispatch(TOwnerSet inFlight) {
+    for (ui32 idx : NonEmptyCbs) {
+        inFlight.set(Cbs[idx].OwnerIdx);
+    }
+    DispatchWeight = 0;
+    HighestDispatchWeight = 0;
+    for (size_t idx = 0; idx < Owners.size(); ++idx) {
+        auto& owner = Owners[idx];
+        const bool hasDemand = inFlight.test(idx) && owner.IoWeightPerMille;
+        if (hasDemand) {
+            if (!owner.HadDemand) {
+                owner.VirtualRuntime = Max(owner.VirtualRuntime, OwnerVirtualTime);
+            }
+            DispatchWeight += owner.IoWeightPerMille;
+            HighestDispatchWeight = Max(HighestDispatchWeight, owner.IoWeightPerMille);
+        }
+        owner.HadDemand = hasDemand;
+    }
+}
+
 TJob* TScheduler::SelectJob(ui64 timeNs) {
+    if (HasFractionalOwners()) {
+        BeginDispatch({});
+    }
+    return SelectJobFromBatch(timeNs, EGateOrder::Deadline);
+}
+
+TJob* TScheduler::SelectJobFromBatch(ui64 timeNs, EGateOrder order) {
     AddSchLogFrame(timeNs);
     // EDF
     bool doLog = IsBinLogEnabled;
@@ -201,41 +261,67 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
     TJob* bestJob = nullptr;
     double totalWeightedCost = 0.0;
 
+    // Choose the least-served VDisk, then let its CBS queues arbitrate I/O priorities.
+    // A stable owner tie-break keeps another VDisk's gate count and EDF deadlines
+    // from adding jitter to this owner's service interval.
+    ui32 nextOwner = Max<ui32>();
+    if (HasFractionalOwners()) {
+        double earliest = Max<double>();
+        for (ui32 idx : NonEmptyCbs) {
+            const ui8 id = Cbs[idx].OwnerIdx;
+            const auto& owner = Owners[id];
+            const double start = owner.VirtualRuntime;
+            if (owner.IoWeightPerMille && owner.IoWeightPerMille < HighestDispatchWeight && owner.VirtualRuntime > OwnerVirtualTime) {
+                continue;
+            }
+            if (owner.IoWeightPerMille && (start < earliest || (start == earliest && id < nextOwner))) {
+                earliest = start;
+                nextOwner = id;
+            }
+        }
+    }
+    auto eligible = [&](const TCbs& cbs) {
+        // System and trim queues keep their usual CBS arbitration.
+        return (!HasFractionalOwners() || cbs.OwnerIdx == nextOwner || !Owners[cbs.OwnerIdx].IoWeightPerMille);
+    };
+
     bool foundAtLeastOneJob = false;
 
-    if (HasAtLeastOneJob) {
-        for (ui32 idx : NonEmptyCbs) {
-            TCbs &cbs = Cbs[idx];
+    for (ui32 idx : NonEmptyCbs) {
+        TCbs &cbs = Cbs[idx];
 
-            if (cbs.IsPresent() && !cbs.IsEmpty()) {
-                foundAtLeastOneJob = true;
+        if (eligible(cbs) && cbs.IsPresent() && !cbs.IsEmpty()) {
+            foundAtLeastOneJob = true;
+            if (order == EGateOrder::Arrival) {
+                TJob* job = cbs.PeekJobBorrowed();
+                if (!bestJob || job->Id < bestJob->Id) {
+                    bestJob = job;
+                }
+                continue;
+            }
 
-                totalWeightedCost += (double)cbs.Weight / (double)cbs.PeekJobBorrowed()->Cost;
+            totalWeightedCost += (double)cbs.Weight / (double)cbs.PeekJobBorrowed()->Cost;
+            if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub) {
+                EvaluateNextJob(idx, timeNs, doLog);
                 if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub) {
-                    EvaluateNextJob(idx, timeNs, doLog);
-                    if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub) {
-                        continue;
-                    }
+                    continue;
                 }
-                if (doLog) {
-                    log.Write(cbs.CbsIdx); // CbsIdx
-                    log.Write((ui64)cbs.State); // CbsState
-                    log.Write(cbs.CbsDeadline); // CbsDeadline
-                    log.Write(cbs.CurBudget); // CbsCurBudget
-                }
-                if (!bestJob) {
-                    bestJob = cbs.PeekJobBorrowed();
-                } else if (cbs.PeekJobBorrowed()->Deadline < bestJob->Deadline) {
-                    bestJob = cbs.PeekJobBorrowed();
-                }
+            }
+            if (doLog) {
+                log.Write(cbs.CbsIdx); // CbsIdx
+                log.Write((ui64)cbs.State); // CbsState
+                log.Write(cbs.CbsDeadline); // CbsDeadline
+                log.Write(cbs.CurBudget); // CbsCurBudget
+            }
+            if (!bestJob) {
+                bestJob = cbs.PeekJobBorrowed();
+            } else if (cbs.PeekJobBorrowed()->Deadline < bestJob->Deadline) {
+                bestJob = cbs.PeekJobBorrowed();
             }
         }
     }
 
     if (!foundAtLeastOneJob) {
-        // This branch will be hit either if no jobs were found or if it was knonwn that there are no jobs.
-        HasAtLeastOneJob = false;
-
         if (doLog) {
             log.Write(Max<ui64>()); // CbsUpdate list terminator
             
@@ -257,7 +343,10 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
 
     if (bestJob) {
         bestJob->State = JobStateRunning;
-        SetCbsState(Cbs[bestJob->CbsIdx], CbsStateRunning);
+        auto& cbs = Cbs[bestJob->CbsIdx];
+        if (order == EGateOrder::Deadline || cbs.State == CbsStateActive) {
+            SetCbsState(cbs, CbsStateRunning);
+        }
         accountCbsIdx = bestJob->CbsIdx;
     } else {
         double threshold = double(Rng() % (1ull << 23)) / double(1ull << 23) * totalWeightedCost;
@@ -266,7 +355,7 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
         
         for (ui32 idx : NonEmptyCbs) {
             TCbs &cbs = Cbs[idx];
-            if (cbs.IsPresent() && !cbs.IsEmpty()) {
+            if (eligible(cbs) && cbs.IsPresent() && !cbs.IsEmpty()) {
                 if (!bestJob) {
                     job = cbs.PeekJobBorrowed();
                     acc += job->WeightedInverseCost;
@@ -280,7 +369,7 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
                 //    bestJob = cbs.PeekJobBorrowed();
                 //}
             }
-            if (cbs.State == CbsStateDepletedGrub) {
+            if (eligible(cbs) && cbs.State == CbsStateDepletedGrub) {
                 accountCbsIdx = idx;
             }
         }
@@ -412,6 +501,18 @@ void TScheduler::CompleteJob(ui64 timeNs, TJob* job) {
     AddSchLogFrame(timeNs);
     TCbs &cbs = Cbs[job->CbsIdx];
     TCbs &account = (job->AccountCbsIdx == TCbs::InvalidIdx ? cbs : Cbs[job->AccountCbsIdx]);
+    if (HasFractionalOwners()) {
+        auto& owner = Owners[cbs.OwnerIdx];
+        if (owner.IoWeightPerMille) {
+            const double cost = Max<i64>(1, job->Cost) * 1000.0;
+            // Charge the selected owner. All owners with pending I/O advance
+            // the common virtual clock, including peers awaiting a device completion.
+            Y_DEBUG_ABORT_UNLESS(DispatchWeight);
+            OwnerVirtualTime += cost / DispatchWeight;
+            owner.VirtualRuntime += cost / owner.IoWeightPerMille;
+        }
+    }
+
     if (account.CurBudget > job->Cost || (Uact > 0.f && account.CurBudget > job->Cost * Uact)) {
         // XXX Ti is blocked
         // qi < (di - t) * Ui, di and qi can be used by future jobs of Ti
@@ -575,16 +676,6 @@ void TScheduler::SchLogKeyframe(ui64 timeNs) {
 
 void TScheduler::OutputLog(IOutputStream &out) {
     SchLog.Output(out, NameTable);
-}
-
-bool TScheduler::IsEmpty() {
-    for (ui32 idx = 0; idx < Cbs.size(); ++idx) {
-        TCbs &cbs = Cbs[idx];
-        if (cbs.IsPresent() && !cbs.IsEmpty()) {
-            return false;
-        }
-    }
-    return true;
 }
 
 } // NSchLab

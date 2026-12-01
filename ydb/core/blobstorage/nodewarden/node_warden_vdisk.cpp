@@ -200,6 +200,7 @@ namespace NKikimr::NStorage {
             // create fake group info
             groupInfo = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dyn),
                 vdisk.Config.GetStoragePoolName(), Nothing(), deviceType, vdisk.Config.GetGroupSizeInUnits());
+            groupInfo->IoWeightPerMille = vdisk.Config.GetIoWeightPerMille();
         }
 
         const auto kind = vdisk.Config.HasVDiskKind() ? vdisk.Config.GetVDiskKind() : NKikimrBlobStorage::TVDiskKind::Default;
@@ -451,6 +452,7 @@ namespace NKikimr::NStorage {
             vdiskConfig->BalancingTimeToSleepIfNothingToDo = TDuration::Seconds(Cfg->BlobStorageConfig->GetVDiskBalancingConfig().GetSecondsToSleepIfNothingToDo());
 
             vdiskConfig->GroupSizeInUnits = groupInfo->GroupSizeInUnits;
+            vdiskConfig->IoWeightPerMille = groupInfo->IoWeightPerMille;
 
             vdiskConfig->EnableDeepScrubbing = EnableDeepScrubbing;
 
@@ -679,12 +681,15 @@ namespace NKikimr::NStorage {
         } else if (record.RuntimeData->DonorMode < record.Config.HasDonorMode() || record.RuntimeData->ReadOnly != record.Config.GetReadOnly()) {
             PoisonLocalVDisk(record);
             StartLocalVDiskActor(record);
-        } else if (record.RuntimeData->DonorMode && vdisk.HasGroupSizeInUnits()) {
+        } else if (record.RuntimeData->DonorMode) {
             auto& runtime = *record.RuntimeData;
-            if (runtime.GroupInfo->GroupSizeInUnits != vdisk.GetGroupSizeInUnits()) {
+            const ui32 size = vdisk.HasGroupSizeInUnits() ? vdisk.GetGroupSizeInUnits() : runtime.GroupInfo->GroupSizeInUnits;
+            const ui32 weight = vdisk.GetIoWeightPerMille();
+            if (runtime.GroupInfo->GroupSizeInUnits != size || runtime.GroupInfo->IoWeightPerMille != weight) {
                 const TVDiskID donorId = record.GetVDiskId();
                 auto info = MakeIntrusive<TBlobStorageGroupInfo>(runtime.GroupInfo, donorId, TActorId());
-                info->GroupSizeInUnits = vdisk.GetGroupSizeInUnits();
+                info->GroupSizeInUnits = size;
+                info->IoWeightPerMille = weight;
                 runtime.GroupInfo = std::move(info);
                 Send(runtime.ServiceId, new TEvVGenerationChange(donorId, runtime.GroupInfo));
             }

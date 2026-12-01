@@ -2670,7 +2670,7 @@ bool TPDisk::YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner) {
     ownerData.GroupSizeInUnits = evYardInit.GroupSizeInUnits;
 
     Keeper.SetOwnerSettings(owner, ownerWeight, evYardInit.GroupSizeInUnits);
-    AddCbsSet(owner);
+    AddCbsSet(owner, evYardInit.IoWeightPerMille);
 
     YDB_LOG_P_LOG(PRI_NOTICE, "Registered known VDisk",
         {"marker", "BPD30"},
@@ -2687,6 +2687,10 @@ bool TPDisk::YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner) {
 }
 
 bool TPDisk::YardInitStart(TYardInit &evYardInit) {
+    if (!TPDiskIoShare::IsValidWeight(evYardInit.IoWeightPerMille)) {
+        ReplyErrorYardInitResult(evYardInit, TPDiskIoShare::InvalidWeightMessage);
+        return false;
+    }
     if (evYardInit.VDisk == TVDiskID::InvalidId) {
         ReplyErrorYardInitResult(evYardInit, "VDisk == InvalidId. Marker# BPD03");
         return false;
@@ -2830,7 +2834,7 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
         ownerRound = ownerData.OwnerRound;
         ADD_RECORD_WITH_TIMESTAMP_TO_OPERATION_LOG(ownerData.OperationLog, "YardInitFinish, OwnerId# " << owner);
 
-        AddCbsSet(owner);
+        AddCbsSet(owner, evYardInit.IoWeightPerMille);
 
         YDB_LOG_P_LOG(PRI_NOTICE, "New owner is created",
             {"marker", "BPD02"},
@@ -2872,6 +2876,10 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
 void TPDisk::YardResize(TYardResize &ev) {
     TStringStream errorReason;
     NKikimrProto::EReplyStatus errStatus = CheckOwnerAndRound(&ev, errorReason);
+    if (errStatus == NKikimrProto::OK && ev.IoWeightPerMille && !TPDiskIoShare::IsValidWeight(*ev.IoWeightPerMille)) {
+        errStatus = NKikimrProto::ERROR;
+        errorReason << TPDiskIoShare::InvalidWeightMessage;
+    }
     if (errStatus != NKikimrProto::OK) {
         Mon.YardResize.CountResponse();
         PCtx->ActorSystem->Send(ev.Sender, new NPDisk::TEvYardResizeResult(errStatus, {}, errorReason.Str()));
@@ -2880,12 +2888,18 @@ void TPDisk::YardResize(TYardResize &ev) {
 
     {
         TGuard<TMutex> guard(StateMutex);
-        OwnerData[ev.Owner].GroupSizeInUnits = ev.GroupSizeInUnits;
-        Keeper.SetOwnerSettings(ev.Owner, GetOwnerWeight(ev.GroupSizeInUnits), ev.GroupSizeInUnits);
+        if (ev.IoWeightPerMille) {
+            ForsetiScheduler.SetOwnerIoWeight(ev.Owner, *ev.IoWeightPerMille);
+        }
+        if (ev.GroupSizeInUnits) {
+            const ui32 size = *ev.GroupSizeInUnits;
+            OwnerData[ev.Owner].GroupSizeInUnits = size;
+            Keeper.SetOwnerSettings(ev.Owner, GetOwnerWeight(size), size);
+        }
     }
 
     auto result = std::make_unique<NPDisk::TEvYardResizeResult>(NKikimrProto::OK, GetStatusFlags(ev.Owner, ev.OwnerGroupType), TString());
-    if (Cfg->ReadOnly) {
+    if (!ev.GroupSizeInUnits || Cfg->ReadOnly) {
         Mon.YardResize.CountResponse();
         PCtx->ActorSystem->Send(ev.Sender, result.release());
     } else {
@@ -2953,6 +2967,7 @@ void TPDisk::CheckSpace(TCheckSpace &evCheckSpace) {
                 ExpectedSlotCount,
                 TString(),
                 GetStatusFlags(OwnerSystem, evCheckSpace.OwnerGroupType));
+    result->IoShare = {ForsetiScheduler.GetOwnerIoWeight(evCheckSpace.Owner), ForsetiScheduler.GetIoWeightReduction()};
     result->NormalizedOccupancy = occupancy;
     result->VDiskSlotUsage = Keeper.GetVDiskSlotUsage(evCheckSpace.Owner);
     result->VDiskRawUsage = Keeper.GetVDiskRawUsage(evCheckSpace.Owner);
@@ -3139,6 +3154,7 @@ void TPDisk::KillOwner(TOwner owner, TOwnerRound killOwnerRound, TCompletionEven
         AtomicDecrement(TotalOwners);
 
         TOwnerRound ownerRound = OwnerData[owner].OwnerRound;
+        ForsetiScheduler.SetOwnerIoWeight(owner, 0);
         OwnerData[owner].Reset(pushedOwnerIntoQuarantine);
         OwnerData[owner].OwnerRound = ownerRound;
         VDiskOwners.erase(vDiskId);
@@ -4599,7 +4615,10 @@ void TPDisk::PushRequestToScheduler(TRequestBase *request) {
 }
 
 void TPDisk::AddJobToScheduler(TRequestBase *request, NSchLab::EJobKind jobKind) {
-    if (UseNoopSchedulerCached) {
+    if (BypassScheduler) {
+        if (const auto& counter = OwnerData[request->Owner].ScheduledCostNs) {
+            counter->Add(request->Cost);
+        }
         RouteRequest(request);
         LWTRACK(PDiskAddToNoopScheduler, request->Orbit, PCtx->PDiskId, request->ReqId.Id, HPSecondsFloat(request->CreationTime),
                 request->Owner, request->IsFast, request->PriorityClass);
@@ -4921,9 +4940,26 @@ void TPDisk::GetJobsFromForsetti() {
     ui64 totalLogReqs = 0;
     ui64 totalNonLogReqs = 0;
 
-    while (ForsetiTimeNs <= virtualDeadline) {
+    if (ForsetiScheduler.HasFractionalOwners()) {
+        NSchLab::TScheduler::TOwnerSet inFlight;
+        const ui64 horizonCycles = HPCyclesMs(ReorderingMs);
+        for (const auto& [vdiskId, owner] : VDiskOwners) {
+            const auto& data = OwnerData[owner];
+            // Keep a returning stream's place while it has issued I/O. Bound
+            // that reservation if the device or a direct-I/O client stalls.
+            if (nowCycles - data.LastIoDispatchCycles <= horizonCycles && data.HaveRequestsInFlight()) {
+                inFlight.set(owner);
+            }
+        }
+        ForsetiScheduler.BeginDispatch(inFlight);
+    }
+    using EGateOrder = NSchLab::TScheduler::EGateOrder;
+    const auto order = UseNoopSchedulerCached ? EGateOrder::Arrival : EGateOrder::Deadline;
+    while (UseNoopSchedulerCached
+            ? totalLogReqs + totalNonLogReqs < MAX_REQS_PER_CYCLE
+            : ForsetiTimeNs <= virtualDeadline) {
         ForsetiTimeNs++;
-        auto* job = ForsetiScheduler.SelectJob(ForsetiTimeNs);
+        auto* job = ForsetiScheduler.SelectJobFromBatch(ForsetiTimeNs, order);
         if (job) {
             TRequestBase* req = static_cast<TRequestBase*>(job->Payload);
 
@@ -4948,6 +4984,11 @@ void TPDisk::GetJobsFromForsetti() {
                 }
             }
 
+            auto& data = OwnerData[req->Owner];
+            if (data.ScheduledCostNs) {
+                data.ScheduledCostNs->Add(job->Cost);
+            }
+            data.LastIoDispatchCycles = nowCycles;
             RouteRequest(req);
             ForsetiTimeNs += job->Cost;
             if (req->GetType() == ERequestType::RequestLogWrite) {
@@ -4990,10 +5031,11 @@ void TPDisk::Update() {
         ForsetiOpPieceSizeCached = Min<i64>(ForsetiOpPieceSizeCached, Cfg->BufferPoolBufferSizeBytes);
         ForsetiOpPieceSizeCached = AlignDown<i64>(ForsetiOpPieceSizeCached, Format.SectorSize);
 
-        auto prev = UseNoopSchedulerCached;
+        auto prev = BypassScheduler;
         UseNoopSchedulerCached = PDiskCategory.IsSolidState() ? UseNoopSchedulerSSD : UseNoopSchedulerHDD;
+        BypassScheduler = UseNoopSchedulerCached && !ForsetiScheduler.HasFractionalOwners();
         // if we are going to start using noop scheduler then drain Forseti scheduler
-        if (!prev && UseNoopSchedulerCached) {
+        if (!prev && BypassScheduler) {
             while (!ForsetiScheduler.IsEmpty()) {
                 GetJobsFromForsetti();
             }
@@ -5031,7 +5073,7 @@ void TPDisk::Update() {
     Mon.UpdateDurationTracker.SchedulingStart();
 
     // Schedule using Forseti Scheduler
-    if (!UseNoopSchedulerCached) {
+    if (!BypassScheduler) {
         GetJobsFromForsetti();
     }
 
@@ -5157,9 +5199,9 @@ void TPDisk::Update() {
     }
 
     // Wait for something to do
-    if (isNothingToDo && InputQueue.GetWaitingSize() == 0 && ForsetiScheduler.IsEmpty()) {
+    if (isNothingToDo && InputQueue.GetWaitingSize() == 0 && (ForsetiScheduler.HasFractionalOwners() || ForsetiScheduler.IsEmpty())) {
         // use deadline to be able to wakeup in situation of pdisk destruction
-        InputQueue.ProducedWait(TDuration::MilliSeconds(10));
+        InputQueue.ProducedWait(TDuration::MilliSeconds(ForsetiScheduler.IsEmpty() ? 10 : 1));
     }
 
     auto entireUpdateMs = Mon.UpdateDurationTracker.UpdateEnded();
@@ -5321,7 +5363,7 @@ void TPDisk::AddCbs(ui32 ownerId, EGate gate, const char *gateName, ui64 minBudg
     }
 }
 
-void TPDisk::AddCbsSet(ui32 ownerId) {
+void TPDisk::AddCbsSet(ui32 ownerId, ui32 ioWeightPerMille) {
     AddCbs(ownerId, GateLog, "Log", ForsetiMinLogCostNs);
     AddCbs(ownerId, GateFresh, "Fresh", 0ull);
     AddCbs(ownerId, GateComp, "Comp", 0ull);
@@ -5333,7 +5375,11 @@ void TPDisk::AddCbsSet(ui32 ownerId) {
     AddCbs(ownerId, GateSyncLog, "SyncLog", 0ull);
     AddCbs(ownerId, GateLow, "LowRead", 0ull);
 
+    auto& data = OwnerData[ownerId];
+    data.ScheduledCostNs = Mon.SchedulerGroup->GetSubgroup("sensor", "ScheduledCostNs")
+        ->GetExpiringNamedCounter("group", ToString(data.VDiskId.GroupID.GetRawId()), true);
     SchedulerConfigure(Cfg->SchedulerCfg, ownerId);
+    ForsetiScheduler.SetOwnerIoWeight(ownerId, ioWeightPerMille);
 }
 
 TChunkIdx TPDisk::GetUnshreddedFreeChunk() {

@@ -110,7 +110,7 @@ namespace NKikimr {
             MonGroup.CapacityAlert(StatusFlagToSpaceColor(msg->StatusFlags));
 
             if (msg->NumOwners > 0 && VCtx->CostTracker) {
-                VCtx->CostTracker->UpdatePDiskParameters(msg->NumOwners, msg->ExpectedSlotCount);
+                VCtx->CostTracker->UpdatePDiskParameters(msg->NumOwners, msg->ExpectedSlotCount, msg->IoShare);
             }
 
             Become(&TThis::WaitFunc);

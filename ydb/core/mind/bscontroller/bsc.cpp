@@ -11,6 +11,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
+#include <ydb/core/blobstorage/base/pdisk_io_share.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
@@ -78,6 +79,8 @@ TBlobStorageController::TVSlotInfo::TVSlotInfo(TVSlotId vSlotId, TPDiskInfo *pdi
             group->AddVSlot(this);
         }
         pdisk->NumActiveDynamicSlots += pdisk->GetOwnerWeight(group->GroupSizeInUnits);
+        pdisk->IoWeightReduction += TPDiskIoShare::FullWeight - group->IoWeightPerMille;
+        ++pdisk->NumLiveVSlots;
     }
 }
 
@@ -303,17 +306,17 @@ bool TBlobStorageController::TGroupInfo::FillInResources(NKikimrBlobStorage::TGr
             size = Min(size.value_or(Max<ui64>()), vdiskSlotSize);
         }
 
-        const ui32 shareFactor = (useExpectedSlotCount && expectedSlotCount)
-            ? expectedSlotCount
-            : pdisk->VSlotsOnPDisk.size() + pdisk->StaticSlotUsage;
+        const ui64 owners = ui64(pdisk->NumLiveVSlots) + pdisk->StaticSlotUsage;
+        const TPDiskIoShare ioShare{IoWeightPerMille, pdisk->IoWeightReduction};
+        const ui32 expected = useExpectedSlotCount ? expectedSlotCount : 0;
         if (metrics.HasMaxIOPS()) {
-            iops = Min(iops.value_or(Max<double>()), metrics.GetMaxIOPS() * 100 / shareFactor * 0.01);
+            iops = Min(iops.value_or(Max<double>()), ioShare.Scale(ui64(metrics.GetMaxIOPS()) * 100, owners, expected) * 0.01);
         }
         if (metrics.HasMaxReadThroughput()) {
-            readThroughput = Min(readThroughput.value_or(Max<ui64>()), metrics.GetMaxReadThroughput() / shareFactor);
+            readThroughput = Min(readThroughput.value_or(Max<ui64>()), ioShare.Scale(metrics.GetMaxReadThroughput(), owners, expected));
         }
         if (metrics.HasMaxWriteThroughput()) {
-            writeThroughput = Min(writeThroughput.value_or(Max<ui64>()), metrics.GetMaxWriteThroughput() / shareFactor);
+            writeThroughput = Min(writeThroughput.value_or(Max<ui64>()), ioShare.Scale(metrics.GetMaxWriteThroughput(), owners, expected));
         }
         if (const auto& vm = vslot->Metrics; vm.HasNormalizedOccupancy()) {
             occupancy = Max(occupancy.value_or(0), vm.GetNormalizedOccupancy());
@@ -1161,6 +1164,8 @@ void TBlobStorageController::ValidateInternalState() {
 #ifndef NDEBUG
     for (const auto& [pdiskId, pdisk] : PDisks) {
         ui32 numActiveDynamicSlots = 0;
+        ui32 numLiveVSlots = 0;
+        ui64 ioWeightReduction = 0;
         for (const auto& [vslotId, vslot] : pdisk->VSlotsOnPDisk) {
             Y_ABORT_UNLESS(vslot == FindVSlot(TVSlotId(pdiskId, vslotId)));
             Y_ABORT_UNLESS(vslot->PDisk == pdisk.Get());
@@ -1168,9 +1173,12 @@ void TBlobStorageController::ValidateInternalState() {
                 const TGroupInfo* group = FindGroup(vslot->GroupId);
                 Y_ABORT_UNLESS(group);
                 numActiveDynamicSlots += pdisk->GetOwnerWeight(group->GroupSizeInUnits);
+                ++numLiveVSlots;
+                ioWeightReduction += TPDiskIoShare::FullWeight - group->IoWeightPerMille;
             }
         }
         Y_ABORT_UNLESS(pdisk->NumActiveDynamicSlots == numActiveDynamicSlots);
+        Y_ABORT_UNLESS(pdisk->NumLiveVSlots == numLiveVSlots && pdisk->IoWeightReduction == ioWeightReduction);
     }
     for (const auto& [vslotId, vslot] : VSlots) {
         Y_ABORT_UNLESS(vslot->VSlotId == vslotId);
@@ -1490,6 +1498,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kProposeStoragePools:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kMergeBoxes:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kMoveGroups:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kSetGroupIoWeight:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kChangeGroupSizeInUnits:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kAddMigrationPlan:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kDeleteMigrationPlan:

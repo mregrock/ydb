@@ -306,6 +306,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(const TIntrusivePtr<TBlobStorageGro
     , GroupGeneration(vdiskId.GroupGeneration)
     , Type(info->Type)
     , GroupSizeInUnits(info->GroupSizeInUnits)
+    , IoWeightPerMille(info->IoWeightPerMille)
     , Topology(info->Topology)
     , Dynamic(GroupID, GroupGeneration)
     , Mirror3dcQuorum(info->Mirror3dcQuorum)
@@ -326,6 +327,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(const TBlobStorageGroupInfo& other,
     , GroupGeneration(other.GroupGeneration)
     , Type(other.Type)
     , GroupSizeInUnits(other.GroupSizeInUnits)
+    , IoWeightPerMille(other.IoWeightPerMille)
     , BlobDepotId(other.BlobDepotId)
     , DecommitStatus(other.DecommitStatus)
     , Group(other.Group)
@@ -424,6 +426,7 @@ TIntrusivePtr<TBlobStorageGroupInfo> TBlobStorageGroupInfo::Parse(const NKikimrB
         res->DecommitStatus = group.GetDecommitStatus();
     }
     res->GroupSizeInUnits = group.GetGroupSizeInUnits();
+    res->IoWeightPerMille = group.GetIoWeightPerMille();
 
     // process encryption parameters
     res->EncryptionMode = static_cast<EEncryptionMode>(group.GetEncryptionMode());

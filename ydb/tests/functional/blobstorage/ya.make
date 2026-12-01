@@ -5,6 +5,7 @@ TEST_SRCS(
     test_node_warden_cache.py
     test_security_token_not_in_logs.py
     test_pdisk_format_info.py
+    test_pdisk_io_weight.py
     test_pdisk_slot_size_in_units.py
     test_replication.py
     test_self_heal.py

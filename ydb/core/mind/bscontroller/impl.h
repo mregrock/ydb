@@ -417,6 +417,8 @@ public:
         bool HasExpectedSlotSize = false;
         ui32 MaxSlots = 0;
         ui32 NumActiveDynamicSlots = 0; // sum of active dynamic VDisk weights; excludes StaticSlotUsage
+        ui64 IoWeightReduction = 0; // sum of (1000 - I/O weight) over live dynamic slots, including donors
+        ui32 NumLiveVSlots = 0; // population for IoWeightReduction, independent of capacity units
         ui32 SlotSizeInUnits = 0;
         TMap<Schema::VSlot::VSlotID::Type, TIndirectReferable<TVSlotInfo>::TPtr> VSlotsOnPDisk; // vslots over this PDisk
 
@@ -729,6 +731,7 @@ public:
         Table::DecommitStatus::Type DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::NONE;
 
         Table::GroupSizeInUnits::Type GroupSizeInUnits;
+        ui32 IoWeightPerMille = Table::IoWeightPerMille::Default;
 
         Table::BridgePileId::Type BridgePileId;
 
@@ -824,6 +827,7 @@ public:
                     Table::SeenOperational,
                     Table::DecommitStatus,
                     Table::GroupSizeInUnits,
+                    Table::IoWeightPerMille,
                     Table::BridgePileId,
                     Table::VirtualGroupName,
                     Table::VirtualGroupState,
@@ -851,6 +855,7 @@ public:
                     &TGroupInfo::SeenOperational,
                     &TGroupInfo::DecommitStatus,
                     &TGroupInfo::GroupSizeInUnits,
+                    &TGroupInfo::IoWeightPerMille,
                     &TGroupInfo::BridgePileId,
                     &TGroupInfo::VirtualGroupName,
                     &TGroupInfo::VirtualGroupState,
@@ -925,6 +930,17 @@ public:
 
         void ClearVDisksInGroup() {
             std::fill(VDisksInGroup.begin(), VDisksInGroup.end(), nullptr);
+        }
+
+        void ForEachSlotAndDonor(auto&& visit) const {
+            for (const TVSlotInfo* slot : VDisksInGroup) {
+                if (slot) {
+                    visit(slot->VSlotId);
+                    for (const TVSlotId& donor : slot->Donors) {
+                        visit(donor);
+                    }
+                }
+            }
         }
 
         void AddVSlot(const TVSlotInfo *vslot) {
@@ -1487,6 +1503,15 @@ public:
             if (VDiskFreshLogoBlobBTreeNumLeadingDisks) {
                 pb->SetVDiskFreshLogoBlobBTreeNumLeadingDisks(*VDiskFreshLogoBlobBTreeNumLeadingDisks);
             }
+        }
+
+        void FillVDiskSettings(NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk *pb, const TGroupInfo& group) const {
+            pb->SetStoragePoolName(Name);
+            pb->SetGroupSizeInUnits(group.GroupSizeInUnits);
+            if (group.IoWeightPerMille != TGroupInfo::Table::IoWeightPerMille::Default) {
+                pb->SetIoWeightPerMille(group.IoWeightPerMille);
+            }
+            FillVDiskOverrides(pb);
         }
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {

@@ -1210,6 +1210,7 @@ message TNodeWardenServiceSet {
         // latches it when the VDisk starts.
         optional uint32 VDiskHeapAllocatorNumLeadingDisks = 13;
         optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 14; // pool override, including zero
+        optional uint32 IoWeightPerMille = 15 [default = 1000]; // also used by donors
     }
 
     message TReplBrokerConfig {

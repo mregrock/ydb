@@ -301,6 +301,9 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
 
         // Delay replication completion so BSC keeps the source slot as a donor.
         std::optional<ui32> restartedSize;
+        std::optional<ui32> restartedIoWeight;
+        std::optional<ui32> liveIoWeight;
+        TActorId donorSkeleton;
         env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplDone) {
                 return false;
@@ -314,7 +317,12 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
                 if (init.SlotId == vslotId && init.VDisk.GroupID == donorId.GroupID) {
                     UNIT_ASSERT_VALUES_EQUAL(init.VDisk, donorYardId);
                     restartedSize = init.GroupSizeInUnits;
+                    restartedIoWeight = init.IoWeightPerMille;
+                    donorSkeleton = init.CutLogID;
                 }
+            }
+            if (ev->GetTypeRewrite() == NPDisk::TEvYardResize::EventType && ev->Sender == donorSkeleton) {
+                liveIoWeight = ev->Get<NPDisk::TEvYardResize>()->IoWeightPerMille;
             }
             return true;
         };
@@ -347,6 +355,18 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         checkDonor();
         UNIT_ASSERT_VALUES_EQUAL(pdisk->GetNumActiveSlots(), weight + 1);
 
+        auto setPartWeight = [&](ui32 ioWeight) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* cmd = request.AddCommand()->MutableSetGroupIoWeight();
+            cmd->SetGroupId(part);
+            cmd->SetWeightPerMille(ioWeight);
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+            env.Sim(TDuration::Seconds(10));
+            UNIT_ASSERT(liveIoWeight);
+            UNIT_ASSERT_VALUES_EQUAL(*liveIoWeight, ioWeight);
+        };
+        setPartWeight(500);
         UNIT_ASSERT_VALUES_EQUAL(findDonorActor(), originalActor);
         restartedSize.reset();
         env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
@@ -356,6 +376,11 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         UNIT_ASSERT_VALUES_UNEQUAL(findDonorActor(), originalActor);
         UNIT_ASSERT(restartedSize);
         UNIT_ASSERT_VALUES_EQUAL(*restartedSize, 2);
+        UNIT_ASSERT(restartedIoWeight);
+        UNIT_ASSERT_VALUES_EQUAL(*restartedIoWeight, 500u);
+        const auto restartedActor = findDonorActor();
+        setPartWeight(1000);
+        UNIT_ASSERT_VALUES_EQUAL(findDonorActor(), restartedActor);
         UNIT_ASSERT_VALUES_EQUAL(pdisk->GetNumActiveSlots(), weight + 1);
         env.Runtime->FilterFunction = {};
     }

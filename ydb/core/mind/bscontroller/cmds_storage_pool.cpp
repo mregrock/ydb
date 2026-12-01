@@ -4,6 +4,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
+#include <ydb/core/blobstorage/base/pdisk_io_share.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
@@ -979,6 +980,33 @@ namespace NKikimr::NBsController {
         }
     }
 
+    void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TSetGroupIoWeight& cmd, TStatus&) {
+        const TGroupId id = TGroupId::FromValue(cmd.GetGroupId());
+        const TGroupInfo* group = Groups.Find(id);
+        if (!group) {
+            throw TExGroupNotFound(cmd.GetGroupId());
+        }
+        if (group->DDisk || group->VDisksInGroup.empty()) {
+            throw TExError() << "GroupId# " << id << " has no VDisks";
+        }
+        if (cmd.HasExpectedGroupGeneration() && cmd.GetExpectedGroupGeneration() != group->Generation) {
+            throw TExGroupGenerationMismatch(cmd.GetGroupId(), cmd.GetExpectedGroupGeneration(), group->Generation);
+        }
+        const ui32 weight = cmd.GetWeightPerMille();
+        if (!TPDiskIoShare::IsValidWeight(weight)) {
+            throw TExError() << TPDiskIoShare::InvalidWeightMessage;
+        }
+        if (group->IoWeightPerMille != weight) {
+            group->ForEachSlotAndDonor([&](TVSlotId slotId) {
+                auto* pdisk = PDisks.FindForUpdate(slotId.ComprisingPDiskId());
+                pdisk->IoWeightReduction += group->IoWeightPerMille;
+                pdisk->IoWeightReduction -= weight;
+            });
+            Groups.FindForUpdate(id)->IoWeightPerMille = weight;
+            GroupContentChanged.insert(id);
+        }
+    }
+
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TChangeGroupSizeInUnits& cmd, TStatus& /*status*/) {
         auto& storagePools = StoragePools.Unshare();
 
@@ -1033,20 +1061,13 @@ namespace NKikimr::NBsController {
 
             auto oldSizeInUnits = group->GroupSizeInUnits;
             auto newSizeInUnits = cmd.GetSizeInUnits();
-            auto updateSlotWeight = [&](TVSlotId vslotId) {
+            group->ForEachSlotAndDonor([&](TVSlotId vslotId) {
                 TPDiskInfo* pdisk = PDisks.FindForUpdate(vslotId.ComprisingPDiskId());
                 Y_ABORT_UNLESS(pdisk);
 
                 pdisk->NumActiveDynamicSlots -= pdisk->GetOwnerWeight(oldSizeInUnits);
                 pdisk->NumActiveDynamicSlots += pdisk->GetOwnerWeight(newSizeInUnits);
-            };
-            for (const auto& vdisk : group->VDisksInGroup) {
-                updateSlotWeight(vdisk->VSlotId);
-                // Donors remain live and are accounted with the current group weight.
-                for (const TVSlotId& donorId : vdisk->Donors) {
-                    updateSlotWeight(donorId);
-                }
-            }
+            });
 
             // update the group size
             group->GroupSizeInUnits = newSizeInUnits;

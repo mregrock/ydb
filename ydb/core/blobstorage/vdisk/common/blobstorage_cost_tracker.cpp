@@ -77,13 +77,13 @@ void TBsCostTracker::CountRequest(ui64 cost) {
     Bucket.Take(cost, GetBucketCapacity());
 }
 
-void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount) {
+void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount, TPDiskIoShare ioShare) {
     const ui64 totalTime = 1'000'000 * static_cast<ui64>(DiskTimeAvailableScale);
-    const ui64 diskTimeAvailable = totalTime / numOwners;
+    const ui64 diskTimeAvailable = ioShare.Scale(totalTime, numOwners);
     Bucket.SetReplenishmentRate(diskTimeAvailable);
     MonGroup->DiskTimeAvailableCtr() = static_cast<i64>(diskTimeAvailable);
     if (expectedSlotCount > 0) {
-        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(totalTime / expectedSlotCount);
+        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(ioShare.Scale(totalTime, numOwners, expectedSlotCount));
     }
 }
 
