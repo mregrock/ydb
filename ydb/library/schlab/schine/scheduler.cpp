@@ -189,6 +189,35 @@ void TScheduler::OnJobCostChange(TCbs *cbs, TIntrusivePtr<TJob> &job, ui64 timeN
     }
 }
 
+void TScheduler::SetOwnerIoWeight(ui8 ownerIdx, ui32 weightPerMille) {
+    // Recovered owners may be removed before their first YardInit registers queues.
+    if (ownerIdx >= Owners.size()) {
+        return;
+    }
+    auto& owner = Owners[ownerIdx];
+    if (owner.IoWeightPerMille == weightPerMille) {
+        return;
+    }
+    const bool wasFractional = owner.IoWeightPerMille && owner.IoWeightPerMille < 1000;
+    const bool isFractional = weightPerMille && weightPerMille < 1000;
+    if (isFractional && !FractionalOwners) {
+        OwnerVirtualTime = 0;
+        for (auto& entry : Owners) {
+            entry.VirtualRuntime = 0;
+        }
+    }
+    // Keep only the outstanding service debt, converted to the new weight.
+    // Unregistering an owner also clears the debt before its ID is reused.
+    if (owner.IoWeightPerMille && weightPerMille) {
+        owner.VirtualRuntime = OwnerVirtualTime + Max(0.0, owner.VirtualRuntime - OwnerVirtualTime)
+            * owner.IoWeightPerMille / weightPerMille;
+    } else {
+        owner.VirtualRuntime = OwnerVirtualTime;
+    }
+    FractionalOwners += ui32(isFractional) - ui32(wasFractional);
+    owner.IoWeightPerMille = weightPerMille;
+}
+
 TJob* TScheduler::SelectJob(ui64 timeNs) {
     AddSchLogFrame(timeNs);
     // EDF
@@ -201,13 +230,37 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
     TJob* bestJob = nullptr;
     double totalWeightedCost = 0.0;
 
+    // Choose the least-served VDisk, then let its CBS queues arbitrate I/O priorities.
+    // A stable owner tie-break keeps another VDisk's gate count and EDF deadlines
+    // from adding jitter to this owner's service interval.
+    ui32 nextOwner = Max<ui32>();
+    if (HasFractionalOwners()) {
+        double earliest = Max<double>();
+        for (ui32 idx : NonEmptyCbs) {
+            const ui8 id = Cbs[idx].OwnerIdx;
+            const auto& owner = Owners[id];
+            const double start = Max(OwnerVirtualTime, owner.VirtualRuntime);
+            if (owner.IoWeightPerMille && (start < earliest || (start == earliest && id < nextOwner))) {
+                earliest = start;
+                nextOwner = id;
+            }
+        }
+        if (nextOwner != Max<ui32>()) {
+            OwnerVirtualTime = earliest;
+        }
+    }
+    auto eligible = [&](const TCbs& cbs) {
+        // System and trim queues keep their usual CBS arbitration.
+        return nextOwner == Max<ui32>() || cbs.OwnerIdx == nextOwner || !Owners[cbs.OwnerIdx].IoWeightPerMille;
+    };
+
     bool foundAtLeastOneJob = false;
 
     if (HasAtLeastOneJob) {
         for (ui32 idx : NonEmptyCbs) {
             TCbs &cbs = Cbs[idx];
 
-            if (cbs.IsPresent() && !cbs.IsEmpty()) {
+            if (eligible(cbs) && cbs.IsPresent() && !cbs.IsEmpty()) {
                 foundAtLeastOneJob = true;
 
                 totalWeightedCost += (double)cbs.Weight / (double)cbs.PeekJobBorrowed()->Cost;
@@ -266,7 +319,7 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
         
         for (ui32 idx : NonEmptyCbs) {
             TCbs &cbs = Cbs[idx];
-            if (cbs.IsPresent() && !cbs.IsEmpty()) {
+            if (eligible(cbs) && cbs.IsPresent() && !cbs.IsEmpty()) {
                 if (!bestJob) {
                     job = cbs.PeekJobBorrowed();
                     acc += job->WeightedInverseCost;
@@ -280,7 +333,7 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
                 //    bestJob = cbs.PeekJobBorrowed();
                 //}
             }
-            if (cbs.State == CbsStateDepletedGrub) {
+            if (eligible(cbs) && cbs.State == CbsStateDepletedGrub) {
                 accountCbsIdx = idx;
             }
         }
@@ -412,6 +465,16 @@ void TScheduler::CompleteJob(ui64 timeNs, TJob* job) {
     AddSchLogFrame(timeNs);
     TCbs &cbs = Cbs[job->CbsIdx];
     TCbs &account = (job->AccountCbsIdx == TCbs::InvalidIdx ? cbs : Cbs[job->AccountCbsIdx]);
+    if (HasFractionalOwners()) {
+        auto& owner = Owners[cbs.OwnerIdx];
+        if (owner.IoWeightPerMille) {
+            // Charge the owner that performed the I/O, even when GRUB lends it another queue's budget.
+            // Clamping on wakeup prevents an idle VDisk from accumulating credit.
+            owner.VirtualRuntime = Max(owner.VirtualRuntime, OwnerVirtualTime)
+                + Max<i64>(1, job->Cost) * 1000.0 / owner.IoWeightPerMille;
+        }
+    }
+
     if (account.CurBudget > job->Cost || (Uact > 0.f && account.CurBudget > job->Cost * Uact)) {
         // XXX Ti is blocked
         // qi < (di - t) * Ui, di and qi can be used by future jobs of Ti

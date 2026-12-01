@@ -155,6 +155,7 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
     TActorId WhiteboardProxyId;
     ui32 SlotId;
     ui32 GroupSizeInUnits;
+    ui32 IoWeightPerMille = 1000;
     bool GetUringRouterClient = false; // if true, PDisk creates/shares an IUringRouterClient
     ui32 UringIdleSpinUs = 10; // used if this request creates the shared router
     bool UringDevNullMode = false; // all DDisk slots sharing this router must agree
@@ -300,11 +301,13 @@ struct TEvYardResize : TEventLocal<TEvYardResize, TEvBlobStorage::EvYardResize> 
     TOwner Owner;
     TOwnerRound OwnerRound;
     ui32 GroupSizeInUnits;
+    std::optional<ui32> IoWeightPerMille;
 
-    TEvYardResize(TOwner owner, TOwnerRound ownerRound, ui32 groupSizeInUnits)
+    TEvYardResize(TOwner owner, TOwnerRound ownerRound, ui32 groupSizeInUnits, std::optional<ui32> ioWeightPerMille = {})
         : Owner(owner)
         , OwnerRound(ownerRound)
         , GroupSizeInUnits(groupSizeInUnits)
+        , IoWeightPerMille(ioWeightPerMille)
     {}
 
     TString ToString() const {

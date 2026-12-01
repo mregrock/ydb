@@ -582,7 +582,7 @@ public:
 
 private:
     void AddCbs(ui32 ownerId, EGate gate, const char *gateName, ui64 minBudget);
-    void AddCbsSet(ui32 ownerId);
+    void AddCbsSet(ui32 ownerId, ui32 ioWeightPerMille);
     void UpdateMinLogCostNs();
     bool HandleReadOnlyIfWrite(TRequestBase *request);
 };

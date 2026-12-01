@@ -444,6 +444,7 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(MergeBoxes)
                     HANDLE_COMMAND(MoveGroups)
                     HANDLE_COMMAND(ChangeGroupSizeInUnits)
+                    HANDLE_COMMAND(SetGroupIoWeight)
                     HANDLE_COMMAND(DropDonorDisk)
                     HANDLE_COMMAND(AddDriveSerial)
                     HANDLE_COMMAND(RemoveDriveSerial)

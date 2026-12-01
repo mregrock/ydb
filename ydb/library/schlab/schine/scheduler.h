@@ -40,6 +40,9 @@ struct TGateRecord {
 
 struct TOwnerRecord {
     TVector<TGateRecord> Gates;
+    // Zero keeps internal queues outside VDisk disk-time accounting.
+    ui32 IoWeightPerMille = 0;
+    double VirtualRuntime = 0;
 };
 
 // Single-threaded. Registered CBS queues and state are managed by the scheduler.
@@ -64,6 +67,8 @@ class TScheduler {
     ui64 TotalWeight = 0;
     ui32 FirstEmptyCbs = 0;
     TVector<TOwnerRecord> Owners;
+    ui32 FractionalOwners = 0;
+    double OwnerVirtualTime = 0;
     ui64 NextJobId = 0;
     TVector<TIntrusivePtr<TJob>> EdfJobs;
     TReallyFastRng32 Rng;
@@ -93,6 +98,9 @@ public:
     // Borrowed until CompleteJob finishes or scheduler/queue is destroyed.
     TJob* SelectJob(ui64 timeNs);
     void UpdateTotalWeight();
+    // 1..1000 shares disk time between registered owners. Zero unregisters an owner.
+    void SetOwnerIoWeight(ui8 ownerIdx, ui32 weightPerMille);
+    bool HasFractionalOwners() const { return FractionalOwners != 0; }
     void EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate);
     void CompleteJob(ui64 timeNs, TJob* job);
     void AddSchLogFrame(ui64 timeNs);

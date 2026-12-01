@@ -1,3 +1,5 @@
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 
@@ -337,5 +339,64 @@ Y_UNIT_TEST_SUITE(GroupSizeInUnits) {
                 "StoragePoolId# (3,14) not found"
             );
         }
+    }
+}
+
+Y_UNIT_TEST_SUITE(GroupIoWeight) {
+    Y_UNIT_TEST(LiveUpdateAndRestart) {
+        ui32 resizedWeight = 0;
+        ui32 initialWeight = 0;
+        TEnvironmentSetup env({.NodeCount = 1, .Erasure = TBlobStorageGroupType::ErasureNone});
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().at(0);
+        const auto info = env.GetGroupInfo(groupId);
+        env.Runtime->FilterFunction = [&, groupId](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NPDisk::TEvYardResize::EventType) {
+                resizedWeight = ev->Get<NPDisk::TEvYardResize>()->IoWeightPerMille.value_or(0);
+            } else if (ev->GetTypeRewrite() == NPDisk::TEvYardInit::EventType) {
+                const auto* init = ev->Get<NPDisk::TEvYardInit>();
+                if (init->VDisk.GroupID.GetRawId() == groupId) {
+                    initialWeight = init->IoWeightPerMille;
+                }
+            }
+            return true;
+        };
+        auto setWeight = [&](ui32 generation, ui32 weight) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* cmd = request.AddCommand()->MutableSetGroupIoWeight();
+            cmd->SetGroupId(groupId);
+            cmd->SetExpectedGroupGeneration(generation);
+            cmd->SetWeightPerMille(weight);
+            return env.Invoke(request);
+        };
+
+        UNIT_ASSERT(!setWeight(info->GroupGeneration, 0).GetSuccess());
+        UNIT_ASSERT(!setWeight(info->GroupGeneration, 1001).GetSuccess());
+        const auto response = setWeight(info->GroupGeneration, 500);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(resizedWeight, 500u);
+        UNIT_ASSERT_VALUES_EQUAL(initialWeight, 0u);
+        UNIT_ASSERT(!setWeight(info->GroupGeneration, 1000).GetSuccess());
+
+        env.RebootTablet(MakeBSControllerID(), TDuration::Seconds(30));
+        const auto config = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GroupSize(), 1);
+        const auto& group = config.GetGroup(0);
+        UNIT_ASSERT_VALUES_EQUAL(group.GetGroupId(), groupId);
+        UNIT_ASSERT_VALUES_EQUAL(group.GetIoWeightPerMille(), 500u);
+        UNIT_ASSERT_VALUES_EQUAL(group.GetGroupSizeInUnits(), info->GroupSizeInUnits);
+        const auto updated = env.GetGroupInfo(groupId);
+        const auto [nodeId, pdiskId, slotId] = DecomposeVDiskServiceId(updated->GetActorId(0));
+        Y_UNUSED(slotId);
+        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
+            new TEvBlobStorage::TEvAskRestartVDisk(pdiskId, updated->GetVDiskId(0))), nodeId);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(initialWeight, 500u);
+        UNIT_ASSERT(setWeight(group.GetGroupGeneration(), 1000).GetSuccess());
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(resizedWeight, 1000u);
+        env.Runtime->FilterFunction = {};
     }
 }

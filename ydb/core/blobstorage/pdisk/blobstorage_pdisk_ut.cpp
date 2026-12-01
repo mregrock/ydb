@@ -4029,6 +4029,41 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         UNIT_ASSERT_VALUES_EQUAL(state.GetUserChunkPoolSize(), 0);
     }
 
+    Y_UNIT_TEST(FractionalIoWeightOverridesNoopWithoutResizing) {
+        TActorTestContext testCtx({.DiskSize = 1_GB, .ChunkSize = 1_MB});
+        testCtx.SafeRunOnPDisk([](NPDisk::TPDisk* pdisk) {
+            pdisk->UseNoopSchedulerHDD = 1;
+            pdisk->UseNoopSchedulerSSD = 1;
+        });
+        TVDiskMock vdisk(&testCtx, true);
+        vdisk.InitFull(2);
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+        auto checkQuota = [&] {
+            return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
+                new NPDisk::TEvCheckSpace(owner, round), NKikimrProto::OK)->TotalChunks;
+        };
+        const ui32 quota = checkQuota();
+        UNIT_ASSERT_GT(quota, 0u);
+        for (ui32 weight : {500u, 1000u}) {
+            testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
+                new NPDisk::TEvYardResize(owner, round, 2, weight), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(checkQuota(), quota);
+            testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
+                UNIT_ASSERT_VALUES_EQUAL(pdisk->UseNoopSchedulerCached, weight == 1000);
+            });
+        }
+
+        testCtx.RestartPDiskSync();
+        auto init = std::make_unique<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
+            testCtx.TestCtx.PDiskGuid, testCtx.Sender, TActorId{}, Max<ui32>(), 2);
+        init->IoWeightPerMille = 500;
+        testCtx.TestResponse<NPDisk::TEvYardInitResult>(init.release(), NKikimrProto::OK);
+        testCtx.SafeRunOnPDisk([](NPDisk::TPDisk* pdisk) {
+            UNIT_ASSERT(pdisk->ForsetiScheduler.HasFractionalOwners());
+        });
+    }
+
     Y_UNIT_TEST(ExpectedSlotSizeRestoresOwnerQuotasWhenDisabled) {
         TActorTestContext testCtx({.DiskSize = 1_GB, .ChunkSize = 1_MB});
         const ui32 chunkSize = testCtx.SafeRunOnPDisk([](const NPDisk::TPDisk* pdisk) {

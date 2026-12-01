@@ -868,6 +868,28 @@ namespace NKikimr::NBsController {
         }
     }
 
+    void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TSetGroupIoWeight& cmd, TStatus&) {
+        const TGroupId id = TGroupId::FromValue(cmd.GetGroupId());
+        const TGroupInfo* group = Groups.Find(id);
+        if (!group) {
+            throw TExGroupNotFound(cmd.GetGroupId());
+        }
+        if (group->DDisk || group->VDisksInGroup.empty()) {
+            throw TExError() << "GroupId# " << id << " has no VDisks";
+        }
+        if (cmd.HasExpectedGroupGeneration() && cmd.GetExpectedGroupGeneration() != group->Generation) {
+            throw TExGroupGenerationMismatch(cmd.GetGroupId(), cmd.GetExpectedGroupGeneration(), group->Generation);
+        }
+        const ui32 weight = cmd.GetWeightPerMille();
+        if (!weight || weight > 1000) {
+            throw TExError() << "WeightPerMille must be in the range 1..1000";
+        }
+        if (group->IoWeightPerMille != weight) {
+            Groups.FindForUpdate(id)->IoWeightPerMille = weight;
+            GroupContentChanged.insert(id);
+        }
+    }
+
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TChangeGroupSizeInUnits& cmd, TStatus& /*status*/) {
         auto& storagePools = StoragePools.Unshare();
 

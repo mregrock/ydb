@@ -147,6 +147,7 @@ message TGroupInfo {
     optional uint32 BridgePileId = 20;
     optional bool DDisk = 21; // is this a Direct Block Group?
     optional TGroupState.EState Mirror3dcState = 22;
+    optional uint32 IoWeightPerMille = 23 [default = 1000];
 }
 
 // VDiskStatus ordering is assumed to be lower for bad statuses and higher for good ones

@@ -4,6 +4,9 @@
 
 #include <util/generic/hash_set.h>
 
+#include <algorithm>
+#include <deque>
+
 namespace NKikimr::NSchLab {
 
 struct TSchedulerTest {
@@ -291,6 +294,130 @@ Y_UNIT_TEST_SUITE(TForsetiOwnership) {
             record();
             UNIT_ASSERT(!scheduler.SelectJob(now));
             UNIT_ASSERT(pending.empty());
+        }
+    }
+}
+
+Y_UNIT_TEST_SUITE(TVDiskIoShare) {
+    struct TStream {
+        ui8 Owner;
+        std::deque<ui64> Enqueued;
+        TVector<ui64> Latencies;
+        i64 Service = 0;
+    };
+
+    TVector<TStream> Run(bool split) {
+        TScheduler scheduler;
+        scheduler.SetIsBinLogEnabled(false);
+        ui64 now = 0;
+        TVector<TStream> streams;
+        for (ui8 i = 0; i < (split ? 9 : 8); ++i) {
+            const ui8 owner = i + 2;
+            TCbs cbs;
+            cbs.MaxBudget = 1000;
+            scheduler.AddCbs(owner, 0, std::move(cbs), now);
+            scheduler.SetOwnerIoWeight(owner, split && i >= 7 ? 500 : 1000);
+            streams.push_back(TStream{owner, {}, {}, 0});
+        }
+        auto submit = [&](TStream& stream) {
+            auto job = scheduler.CreateJob();
+            job->Cost = 1000;
+            job->Payload = &stream;
+            stream.Enqueued.push_back(now);
+            UNIT_ASSERT(scheduler.AddJob(job, stream.Owner, 0, now));
+        };
+        for (auto& stream : streams) {
+            submit(stream);
+            submit(stream);
+        }
+        for (ui32 i = 0; i < 8192 + 65536; ++i) {
+            auto* job = scheduler.SelectJob(now);
+            UNIT_ASSERT(job);
+            auto& stream = *static_cast<TStream*>(job->Payload);
+            now += job->Cost;
+            if (i >= 8192) { // exclude warmup
+                stream.Service += job->Cost;
+                stream.Latencies.push_back(now - stream.Enqueued.front());
+            }
+            stream.Enqueued.pop_front();
+            scheduler.CompleteJob(now, job);
+            submit(stream);
+        }
+        for (auto& stream : streams) {
+            std::sort(stream.Latencies.begin(), stream.Latencies.end());
+        }
+        return streams;
+    }
+
+    Y_UNIT_TEST(ChargeDiskTimeAcrossAllGatesOfAnOwner) {
+        TScheduler scheduler;
+        scheduler.SetIsBinLogEnabled(false);
+        ui64 now = 0;
+        struct TGate {
+            ui8 Owner;
+            ui8 Gate;
+            i64 Cost;
+            i64 Service = 0;
+        };
+        TGate full{2, 0, 1000};
+        TGate halfRead{3, 0, 2000};
+        TGate halfWrite{3, 1, 3000};
+        for (const auto* gate : {&full, &halfRead, &halfWrite}) {
+            TCbs cbs;
+            cbs.MaxBudget = gate->Cost;
+            scheduler.AddCbs(gate->Owner, gate->Gate, std::move(cbs), now);
+        }
+        scheduler.SetOwnerIoWeight(full.Owner, 1000);
+        scheduler.SetOwnerIoWeight(halfRead.Owner, 500);
+        auto submit = [&](TGate& gate) {
+            auto job = scheduler.CreateJob();
+            job->Cost = gate.Cost;
+            job->Payload = &gate;
+            UNIT_ASSERT(scheduler.AddJob(job, gate.Owner, gate.Gate, now));
+        };
+        auto run = [&](ui32 jobs) {
+            for (ui32 i = 0; i < jobs; ++i) {
+                auto* job = scheduler.SelectJob(now);
+                UNIT_ASSERT(job);
+                auto& gate = *static_cast<TGate*>(job->Payload);
+                gate.Service += job->Cost;
+                now += job->Cost;
+                scheduler.CompleteJob(now, job);
+                submit(gate);
+            }
+        };
+
+        // A half-weight owner can consume every opportunity while its peer is idle.
+        submit(halfRead);
+        run(1000);
+        UNIT_ASSERT_VALUES_EQUAL(halfRead.Service, now);
+        halfRead.Service = 0;
+        submit(full);
+        submit(halfWrite);
+        run(12000);
+        UNIT_ASSERT_GT(halfRead.Service, 0);
+        UNIT_ASSERT_GT(halfWrite.Service, 0);
+        UNIT_ASSERT_LE(std::abs(full.Service - 2 * (halfRead.Service + halfWrite.Service)), 2 * halfWrite.Cost);
+    }
+
+    Y_UNIT_TEST(TwoHalfVDisksPreserveControlLatencyAndService) {
+        const auto baseline = Run(false);
+        const auto split = Run(true);
+        auto p99 = [](const TStream& stream) {
+            UNIT_ASSERT(!stream.Latencies.empty());
+            return stream.Latencies[(stream.Latencies.size() * 99 - 1) / 100];
+        };
+        for (ui32 i = 0; i < 7; ++i) {
+            UNIT_ASSERT_DOUBLES_EQUAL(split[i].Service, baseline[i].Service, baseline[i].Service * 0.02);
+            // One additional non-preemptible request can be ahead of the control VDisk.
+            UNIT_ASSERT_C(p99(split[i]) <= p99(baseline[i]) + 1000,
+                "owner " << i << ", baseline p99 " << p99(baseline[i]) << ", split p99 " << p99(split[i]));
+        }
+        Cout << "Control p99: " << p99(baseline[0]) << " ns (8 VDisks), " << p99(split[0])
+            << " ns (7 full + 2 half); disk time: " << baseline[7].Service << " ns -> "
+            << split[7].Service << " + " << split[8].Service << " ns" << Endl;
+        for (ui32 i : {7u, 8u}) {
+            UNIT_ASSERT_DOUBLES_EQUAL(2 * split[i].Service, baseline[7].Service, baseline[7].Service * 0.02);
         }
     }
 }

@@ -1063,6 +1063,7 @@ message TNodeWardenServiceSet {
         // Set when the storage pool overrides the global knob, including 0. Absent means inherit. NodeWarden
         // latches it when the VDisk starts.
         optional uint32 VDiskHeapAllocatorNumLeadingDisks = 13;
+        optional uint32 IoWeightPerMille = 14 [default = 1000]; // also used by donors
     }
 
     message TReplBrokerConfig {

@@ -2667,7 +2667,7 @@ bool TPDisk::YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner) {
     ownerData.GroupSizeInUnits = evYardInit.GroupSizeInUnits;
 
     Keeper.SetOwnerSettings(owner, ownerWeight, evYardInit.GroupSizeInUnits);
-    AddCbsSet(owner);
+    AddCbsSet(owner, evYardInit.IoWeightPerMille);
 
     YDB_LOG_P_LOG(PRI_NOTICE, "Registered known VDisk",
         {"marker", "BPD30"},
@@ -2684,6 +2684,10 @@ bool TPDisk::YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner) {
 }
 
 bool TPDisk::YardInitStart(TYardInit &evYardInit) {
+    if (!evYardInit.IoWeightPerMille || evYardInit.IoWeightPerMille > 1000) {
+        ReplyErrorYardInitResult(evYardInit, "VDisk I/O weight must be in the range 1..1000");
+        return false;
+    }
     if (evYardInit.VDisk == TVDiskID::InvalidId) {
         ReplyErrorYardInitResult(evYardInit, "VDisk == InvalidId. Marker# BPD03");
         return false;
@@ -2827,7 +2831,7 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
         ownerRound = ownerData.OwnerRound;
         ADD_RECORD_WITH_TIMESTAMP_TO_OPERATION_LOG(ownerData.OperationLog, "YardInitFinish, OwnerId# " << owner);
 
-        AddCbsSet(owner);
+        AddCbsSet(owner, evYardInit.IoWeightPerMille);
 
         YDB_LOG_P_LOG(PRI_NOTICE, "New owner is created",
             {"marker", "BPD02"},
@@ -2869,6 +2873,10 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
 void TPDisk::YardResize(TYardResize &ev) {
     TStringStream errorReason;
     NKikimrProto::EReplyStatus errStatus = CheckOwnerAndRound(&ev, errorReason);
+    if (errStatus == NKikimrProto::OK && ev.IoWeightPerMille && (!*ev.IoWeightPerMille || *ev.IoWeightPerMille > 1000)) {
+        errStatus = NKikimrProto::ERROR;
+        errorReason << "VDisk I/O weight must be in the range 1..1000";
+    }
     if (errStatus != NKikimrProto::OK) {
         Mon.YardResize.CountResponse();
         PCtx->ActorSystem->Send(ev.Sender, new NPDisk::TEvYardResizeResult(errStatus, {}, errorReason.Str()));
@@ -2877,6 +2885,9 @@ void TPDisk::YardResize(TYardResize &ev) {
 
     {
         TGuard<TMutex> guard(StateMutex);
+        if (ev.IoWeightPerMille) {
+            ForsetiScheduler.SetOwnerIoWeight(ev.Owner, *ev.IoWeightPerMille);
+        }
         OwnerData[ev.Owner].GroupSizeInUnits = ev.GroupSizeInUnits;
         Keeper.SetOwnerSettings(ev.Owner, GetOwnerWeight(ev.GroupSizeInUnits), ev.GroupSizeInUnits);
     }
@@ -3136,6 +3147,7 @@ void TPDisk::KillOwner(TOwner owner, TOwnerRound killOwnerRound, TCompletionEven
         AtomicDecrement(TotalOwners);
 
         TOwnerRound ownerRound = OwnerData[owner].OwnerRound;
+        ForsetiScheduler.SetOwnerIoWeight(owner, 0);
         OwnerData[owner].Reset(pushedOwnerIntoQuarantine);
         OwnerData[owner].OwnerRound = ownerRound;
         VDiskOwners.erase(vDiskId);
@@ -4938,7 +4950,8 @@ void TPDisk::Update() {
         ForsetiOpPieceSizeCached = AlignDown<i64>(ForsetiOpPieceSizeCached, Format.SectorSize);
 
         auto prev = UseNoopSchedulerCached;
-        UseNoopSchedulerCached = PDiskCategory.IsSolidState() ? UseNoopSchedulerSSD : UseNoopSchedulerHDD;
+        UseNoopSchedulerCached = !ForsetiScheduler.HasFractionalOwners()
+            && (PDiskCategory.IsSolidState() ? UseNoopSchedulerSSD : UseNoopSchedulerHDD);
         // if we are going to start using noop scheduler then drain Forseti scheduler
         if (!prev && UseNoopSchedulerCached) {
             while (!ForsetiScheduler.IsEmpty()) {
@@ -5265,7 +5278,7 @@ void TPDisk::AddCbs(ui32 ownerId, EGate gate, const char *gateName, ui64 minBudg
     }
 }
 
-void TPDisk::AddCbsSet(ui32 ownerId) {
+void TPDisk::AddCbsSet(ui32 ownerId, ui32 ioWeightPerMille) {
     AddCbs(ownerId, GateLog, "Log", ForsetiMinLogCostNs);
     AddCbs(ownerId, GateFresh, "Fresh", 0ull);
     AddCbs(ownerId, GateComp, "Comp", 0ull);
@@ -5278,6 +5291,7 @@ void TPDisk::AddCbsSet(ui32 ownerId) {
     AddCbs(ownerId, GateLow, "LowRead", 0ull);
 
     SchedulerConfigure(Cfg->SchedulerCfg, ownerId);
+    ForsetiScheduler.SetOwnerIoWeight(ownerId, ioWeightPerMille);
 }
 
 TChunkIdx TPDisk::GetUnshreddedFreeChunk() {

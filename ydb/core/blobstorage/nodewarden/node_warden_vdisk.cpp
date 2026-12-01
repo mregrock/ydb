@@ -200,6 +200,7 @@ namespace NKikimr::NStorage {
             // create fake group info
             groupInfo = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dyn),
                 vdisk.Config.GetStoragePoolName(), Nothing(), deviceType);
+            groupInfo->IoWeightPerMille = vdisk.Config.GetIoWeightPerMille();
         }
 
         const auto kind = vdisk.Config.HasVDiskKind() ? vdisk.Config.GetVDiskKind() : NKikimrBlobStorage::TVDiskKind::Default;
@@ -438,6 +439,7 @@ namespace NKikimr::NStorage {
             vdiskConfig->BalancingTimeToSleepIfNothingToDo = TDuration::Seconds(Cfg->BlobStorageConfig->GetVDiskBalancingConfig().GetSecondsToSleepIfNothingToDo());
 
             vdiskConfig->GroupSizeInUnits = groupInfo->GroupSizeInUnits;
+            vdiskConfig->IoWeightPerMille = groupInfo->IoWeightPerMille;
 
             vdiskConfig->EnableDeepScrubbing = EnableDeepScrubbing;
 
@@ -658,7 +660,8 @@ namespace NKikimr::NStorage {
             }
         } else if (!record.RuntimeData) {
             StartLocalVDiskActor(record);
-        } else if (record.RuntimeData->DonorMode < record.Config.HasDonorMode() || record.RuntimeData->ReadOnly != record.Config.GetReadOnly()) {
+        } else if (record.RuntimeData->DonorMode < record.Config.HasDonorMode() || record.RuntimeData->ReadOnly != record.Config.GetReadOnly()
+                || (record.RuntimeData->DonorMode && record.RuntimeData->GroupInfo->IoWeightPerMille != record.Config.GetIoWeightPerMille())) {
             PoisonLocalVDisk(record);
             StartLocalVDiskActor(record);
         }

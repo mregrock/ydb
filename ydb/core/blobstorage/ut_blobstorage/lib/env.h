@@ -939,7 +939,10 @@ config:
                 for (const auto& [vdiskId, vdiskActorId] : vdisks) {
                     dyn.PushBackActorId(vdiskActorId);
                 }
-                return new TBlobStorageGroupInfo(std::move(topology), std::move(dyn), "storage_pool", {}, NPDisk::DEVICE_TYPE_UNKNOWN, group.GetGroupSizeInUnits());
+                auto info = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dyn), "storage_pool",
+                    TMaybe<TKikimrScopeId>(), NPDisk::DEVICE_TYPE_UNKNOWN, group.GetGroupSizeInUnits());
+                info->IoWeightPerMille = group.HasIoWeightPerMille() ? group.GetIoWeightPerMille() : 1000;
+                return info;
             }
         }
         return nullptr;

@@ -139,6 +139,7 @@ public:
     TActorId WhiteboardProxyId;
     ui32 SlotId;
     ui32 GroupSizeInUnits;
+    ui32 IoWeightPerMille;
     bool GetUringRouterClient;
     ui32 UringIdleSpinUs;
     bool UringDevNullMode;
@@ -151,6 +152,7 @@ public:
         , WhiteboardProxyId(ev.WhiteboardProxyId)
         , SlotId(ev.SlotId)
         , GroupSizeInUnits(ev.GroupSizeInUnits)
+        , IoWeightPerMille(ev.IoWeightPerMille)
         , GetUringRouterClient(ev.GetUringRouterClient)
         , UringIdleSpinUs(ev.UringIdleSpinUs)
         , UringDevNullMode(ev.UringDevNullMode)
@@ -187,10 +189,12 @@ public:
 class TYardResize : public TRequestBase {
 public:
     ui32 GroupSizeInUnits;
+    std::optional<ui32> IoWeightPerMille;
 
     TYardResize(const NPDisk::TEvYardResize &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::YardResize, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::Other)
         , GroupSizeInUnits(ev.GroupSizeInUnits)
+        , IoWeightPerMille(ev.IoWeightPerMille)
     {}
 
     ERequestType GetType() const override {

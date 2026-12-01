@@ -544,6 +544,9 @@ void TBlobStorageController::ReadVSlot(const TVSlotInfo& vslot, TEvBlobStorage::
         const TStoragePoolInfo& info = StoragePools.at(group->StoragePoolId);
         vDisk->SetStoragePoolName(info.Name);
         vDisk->SetGroupSizeInUnits(group->GroupSizeInUnits);
+        if (group->IoWeightPerMille != 1000) {
+            vDisk->SetIoWeightPerMille(group->IoWeightPerMille);
+        }
         if (info.VDiskHeapAllocatorNumLeadingDisks) {
             vDisk->SetVDiskHeapAllocatorNumLeadingDisks(*info.VDiskHeapAllocatorNumLeadingDisks);
         }

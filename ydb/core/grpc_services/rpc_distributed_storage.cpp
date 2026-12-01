@@ -403,6 +403,9 @@ void ConvertGroup(const NKikimrBlobStorage::TBaseConfig::TGroup& from, Ydb::Dist
     to.set_seen_operational(from.GetSeenOperational());
 
     to.set_size_in_units(from.GetGroupSizeInUnits());
+    if (from.HasIoWeightPerMille()) {
+        to.set_io_weight_per_mille(from.GetIoWeightPerMille());
+    }
     to.set_is_static(IsStaticGroup(from.GetGroupId()));
     to.set_is_proxy(from.GetIsProxyGroup());
 

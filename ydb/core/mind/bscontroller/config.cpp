@@ -28,7 +28,7 @@ namespace NKikimr::NBsController {
 
             void Execute() {
                 ApplyUpdates();
-                PublishHeapAllocatorOverrides();
+                PublishVDiskSettings();
 
                 for (auto &pair : Services) {
                     const TNodeId &nodeId = pair.first;
@@ -82,11 +82,8 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            // NodeWarden latches the pool override from the VDisk record when the VDisk starts. Resend the records
-            // of every VDisk, donors included, whose pool override may have changed: groups of pools with a changed
-            // override and groups moved to another pool. Group generation stays put, and a running VDisk keeps the
-            // mode it latched.
-            void PublishHeapAllocatorOverrides() {
+            // Donors also need slot records: they do not subscribe to the current group generation.
+            void PublishVDiskSettings() {
                 THashSet<TGroupId> groups;
                 const auto& storagePoolGroups = State.StoragePoolGroups.Get();
                 for (const TBoxStoragePoolId& poolId : State.HeapAllocatorNumLeadingDisksChanged) {
@@ -96,7 +93,8 @@ namespace NKikimr::NBsController {
                     }
                 }
                 for (auto&& [base, overlay] : State.Groups.Diff()) {
-                    if (base && overlay->second && base->second->StoragePoolId != overlay->second->StoragePoolId) {
+                    if (base && overlay->second && (base->second->StoragePoolId != overlay->second->StoragePoolId
+                            || base->second->IoWeightPerMille != overlay->second->IoWeightPerMille)) {
                         groups.insert(overlay->first);
                     }
                 }
@@ -254,6 +252,9 @@ namespace NKikimr::NBsController {
                     const TStoragePoolInfo& pool = State.StoragePools.Get().at(group->StoragePoolId);
                     item.SetStoragePoolName(pool.Name);
                     item.SetGroupSizeInUnits(group->GroupSizeInUnits);
+                    if (group->IoWeightPerMille != 1000) {
+                        item.SetIoWeightPerMille(group->IoWeightPerMille);
+                    }
                     if (pool.VDiskHeapAllocatorNumLeadingDisks) {
                         item.SetVDiskHeapAllocatorNumLeadingDisks(*pool.VDiskHeapAllocatorNumLeadingDisks);
                     }
@@ -1724,6 +1725,7 @@ namespace NKikimr::NBsController {
             if (group.DDisk) {
                 pb->SetDDisk(true);
             }
+            pb->SetIoWeightPerMille(group.IoWeightPerMille);
             if (group.GroupSizeInUnits != 0) {
                 pb->SetGroupSizeInUnits(group.GroupSizeInUnits);
             }
@@ -1868,6 +1870,11 @@ namespace NKikimr::NBsController {
 
             if (groupInfo.BridgeGroupInfo) {
                 group->MergeFrom(*groupInfo.BridgeGroupInfo);
+            }
+            if (groupInfo.IoWeightPerMille != 1000) {
+                group->SetIoWeightPerMille(groupInfo.IoWeightPerMille);
+            } else {
+                group->ClearIoWeightPerMille();
             }
             if (groupInfo.BridgeProxyGroupId) {
                 groupInfo.BridgeProxyGroupId->CopyToProto(group, &NKikimrBlobStorage::TGroupInfo::SetBridgeProxyGroupId);

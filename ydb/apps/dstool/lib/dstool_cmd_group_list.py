@@ -60,6 +60,8 @@ def _convert_legacy_storage_state(data):
         group.box_id = source.BoxId
         group.storage_pool_id = source.StoragePoolId
         group.size_in_units = source.GroupSizeInUnits
+        if source.HasField('IoWeightPerMille'):
+            group.io_weight_per_mille = source.IoWeightPerMille
         group.seen_operational = source.SeenOperational
 
         expected_status = kikimr_bs3.TGroupStatus.E.Name(source.ExpectedStatus)
@@ -163,6 +165,7 @@ def do(args):
         'Generation',
         'ErasureSpecies',
         'SizeInUnits',
+        'IoWeightPerMille',
         'ExpectedStatus',
         'OperatingStatus',
         'SeenOperational',
@@ -226,6 +229,8 @@ def do(args):
         group_stat['Generation'] = group.generation
         group_stat['ErasureSpecies'] = group.erasure_species
         group_stat['SizeInUnits'] = group.size_in_units
+        if group.HasField('io_weight_per_mille'):
+            group_stat['IoWeightPerMille'] = group.io_weight_per_mille
         group_stat['ExpectedStatus'] = _group_status_name(group.expected_status)
         group_stat['OperatingStatus'] = _group_status_name(group.operating_status)
         group_stat['SeenOperational'] = group.seen_operational

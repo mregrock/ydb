@@ -86,6 +86,18 @@ The composition of each group is not constant and may change while the system is
 
 As a rule, groups of two adjacent generations differ by no more than one slot.
 
+#### VDisk I/O weight
+
+When VDisks compete for I/O on the same PDisk, each group's I/O weight determines the relative share of disk time available to its VDisks. The weight ranges from 1 to 1000 and defaults to 1000. This command gives all VDisks in a dynamic physical group half the usual weight. Set `ENDPOINT` to the cluster endpoint and replace `2181038080` with the group ID.
+
+```bash
+ydb-dstool -e "$ENDPOINT" group set-io-weight --group-ids 2181038080 --weight-per-mille 500
+```
+
+Under sustained contention, two VDisks with weight 500 each share as much disk time as one VDisk with weight 1000. A VDisk can use spare bandwidth when its peers are idle. Its space quota is configured independently.
+
+Before setting the weight, upgrade BSC and the storage nodes hosting the VDisks to versions that support it. A PDisk with a VDisk below weight 1000 uses the Forseti scheduler even when the noop scheduler is enabled.
+
 #### Per-pile allocation overrides
 
 In a bridged cluster, `blob_storage_config.storage_pool_pile_overrides` selects allocation settings by pile name. Rules are stored in the distributed storage configuration, separately from pool definitions. BSC applies them to physical pile groups, including inline groups, when allocating or repairing groups and when Console resends `DefineStoragePool`, for example to increase the group count. Overrides do not rewrite the base pool definition. Ordinary groups spanning piles and DDisk groups do not use these overrides.
