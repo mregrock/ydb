@@ -17,8 +17,10 @@ from ydb.tests.library.harness.kikimr_runner import KiKiMR
 
 POOL = "io-weight"
 MIB = 1 << 20
-WINDOW_SECONDS = 30
+WINDOW_SECONDS = 90
+MAX_CONTROL_P99_RATIO = 1.25
 HANDLES = ("GetFast", "PutUserData")
+PDISK_LATENCIES = ("deviceReadDurationMs", "deviceWriteDurationMs", "getResponseHullOnlineRtMs", "logresponseMs")
 
 
 def configure(cluster, commands):
@@ -106,6 +108,8 @@ def snapshot(url, pdisk, groups):
                 disks[group][name] = metric["value"]
         elif name in ("PDiskThreadCPU", "DeviceBytesRead", "DeviceBytesWritten"):
             device[name] = metric["value"]
+        elif name in PDISK_LATENCIES:
+            device[name] = metric["hist"]
     return time.monotonic(), device, disks
 
 
@@ -116,13 +120,15 @@ def latency(before, after):
     total = sum(counts)
     assert total > 0 and min(counts) >= 0, (total, counts)
     result = {"completions": total}
+    bounds = after["bounds"]
     for percentile in (99, 99.9):
         target = math.ceil(total * percentile / 100)
         seen = 0
-        for upper, count in zip(after["bounds"] + [math.inf], counts):
+        for lower, upper, count in zip([0] + bounds, bounds + [math.inf], counts):
             seen += count
             if seen >= target:
                 assert math.isfinite(upper), (percentile, counts)
+                result[f"p{percentile}_lower_ms"] = lower
                 result[f"p{percentile}_ms"] = upper
                 break
     return result
@@ -158,6 +164,8 @@ def measure(url, pdisk, weights, blob_size, warmup_seconds=8):
         "pdisk_cpu_pct": device_rate("PDiskThreadCPU") / 10000,
         "device_read_mib_s": device_rate("DeviceBytesRead") / MIB,
         "device_write_mib_s": device_rate("DeviceBytesWritten") / MIB,
+        "pdisk_latency": {name: latency(device_before[name], device_after[name]) for name in PDISK_LATENCIES
+                          if name in device_before and name in device_after and device_before[name] != device_after[name]},
         "groups": {},
     }
     for group in weights:
@@ -189,9 +197,13 @@ def test_two_half_vdisks(monkeypatch):
         cfg.yaml_config.setdefault("immediate_controls_config", {})["pdisk_controls"] = {
             "use_noop_scheduler_hdd": int(scheduler == "noop")
         }
-        # Use finer buckets than the default HDD histogram to compare the tails.
+        # Two buckets per 25% in the measured tail range. Use integer milliseconds
+        # so the boundaries survive serialization and two steps span at least 25%.
+        tail_bounds = [3200, round(3200 / math.sqrt(MAX_CONTROL_P99_RATIO))]
+        while len(tail_bounds) < 45:
+            tail_bounds.append(math.floor(tail_bounds[-2] / MAX_CONTROL_P99_RATIO))
         cfg.yaml_config.setdefault("metrics_config", {})["common_latency_hist_bounds"] = {
-            "rot": [round(0.25 * 1.2**i, 4) for i in range(44)] + [1000, 1500, 2500, 5000, 10000, 60000]
+            "rot": [4, 12, *reversed(tail_bounds), 5000, 10000, 60000]
         }
         cluster = KiKiMR(cfg)
         try:
@@ -203,7 +215,7 @@ def test_two_half_vdisks(monkeypatch):
             blob_size = int(yatest.common.get_param("io_weight_blob_size", MIB))
             for group in full:
                 start_load(url, group, blob_size)
-            report["baseline"] = measure(url, pdisk, dict.fromkeys(full, 1000), blob_size, warmup_seconds=WINDOW_SECONDS)
+            report["baseline"] = measure(url, pdisk, dict.fromkeys(full, 1000), blob_size, warmup_seconds=30)
 
             pool.NumGroups = 9
             configure(cluster, [("DefineStoragePool", pool)])
@@ -246,10 +258,14 @@ def test_two_half_vdisks(monkeypatch):
             if throughput_ratio < 0.75 or not 0.75 <= throughput_ratio / speed_change <= 1.25:
                 deviations.append(f"{group} {handle} control throughput ratio {throughput_ratio:.2f}"
                                   f" (control median {speed_change:.2f})")
-            if split["p99_ms"] > 1.25 * baseline["p99_ms"]:
-                deviations.append(f"{group} {handle} control p99 {baseline['p99_ms']} -> {split['p99_ms']} ms")
-            if split["p99.9_ms"] > max(1000, 2 * baseline["p99.9_ms"]):
-                deviations.append(f"{group} {handle} control p99.9 increased to {split['p99.9_ms']} ms")
+            # A histogram places each percentile in (lower, upper]. Only report
+            # a regression if even the closest possible values exceed the limit.
+            for percentile, limit in (("p99", MAX_CONTROL_P99_RATIO * baseline["p99_ms"]),
+                                      ("p99.9", max(1000, 2 * baseline["p99.9_ms"]))):
+                lower, upper = percentile + "_lower_ms", percentile + "_ms"
+                if split[lower] >= limit:
+                    deviations.append(f"{group} {handle} control {percentile} "
+                                      f"({baseline[lower]}, {baseline[upper]}] -> ({split[lower]}, {split[upper]}] ms")
         reference = baseline_rows[full[-1]][handle]["mib_s"] * speed_change
         for group in halves:
             fraction = split_rows[group][handle]["mib_s"] / reference
