@@ -1,6 +1,7 @@
 PY3TEST()
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
+PY_SRCS(TOP_LEVEL pdisk_io_weight.py)
 TEST_SRCS(
     test_node_warden_cache.py
     test_security_token_not_in_logs.py
@@ -42,4 +43,8 @@ END()
 
 RECURSE(
     replication_rate_control
+)
+
+RECURSE_FOR_TESTS(
+    io_weight_benchmark
 )

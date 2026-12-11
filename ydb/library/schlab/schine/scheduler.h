@@ -99,8 +99,8 @@ public:
     bool AddJob(TIntrusivePtr<TJob> &job, ui8 ownerIdx, ui8 gateIdx, ui64 timeNs);
     ui64 MakeNextJobId();
     void OnJobCostChange(TCbs *cbs, TIntrusivePtr<TJob> &job, ui64 timeNs, ui64 prevCost);
-    // Borrowed until CompleteJob finishes or scheduler/queue is destroyed.
     enum class EGateOrder { Deadline, Arrival };
+    // Both selection methods return a job borrowed until CompleteJob finishes or the scheduler/queue is destroyed.
     TJob* SelectJob(ui64 timeNs);
     // For a multi-job batch, call BeginDispatch after enqueueing its requests.
     TJob* SelectJobFromBatch(ui64 timeNs, EGateOrder order);

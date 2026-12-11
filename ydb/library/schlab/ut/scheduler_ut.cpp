@@ -306,7 +306,7 @@ Y_UNIT_TEST_SUITE(TVDiskIoShare) {
         i64 Service = 0;
     };
 
-    TVector<TStream> Run(bool split) {
+    TVector<TStream> Run(bool split, TScheduler::EGateOrder order) {
         TScheduler scheduler;
         scheduler.SetIsBinLogEnabled(false);
         ui64 now = 0;
@@ -331,7 +331,10 @@ Y_UNIT_TEST_SUITE(TVDiskIoShare) {
             submit(stream);
         }
         for (ui32 i = 0; i < 8192 + 65536; ++i) {
-            auto* job = scheduler.SelectJob(now);
+            if (scheduler.HasFractionalOwners()) {
+                scheduler.BeginDispatch({});
+            }
+            auto* job = scheduler.SelectJobFromBatch(now, order);
             UNIT_ASSERT(job);
             auto& stream = *static_cast<TStream*>(job->Payload);
             now += job->Cost;
@@ -444,9 +447,9 @@ Y_UNIT_TEST_SUITE(TVDiskIoShare) {
         UNIT_ASSERT(scheduler.IsEmpty());
     }
 
-    Y_UNIT_TEST(TwoHalfVDisksPreserveControlLatencyAndService) {
-        const auto baseline = Run(false);
-        const auto split = Run(true);
+    void CheckTwoHalfVDisks(TScheduler::EGateOrder order) {
+        const auto baseline = Run(false, order);
+        const auto split = Run(true, order);
         auto p99 = [](const TStream& stream) {
             UNIT_ASSERT(!stream.Latencies.empty());
             return stream.Latencies[(stream.Latencies.size() * 99 - 1) / 100];
@@ -463,6 +466,14 @@ Y_UNIT_TEST_SUITE(TVDiskIoShare) {
         for (ui32 i : {7u, 8u}) {
             UNIT_ASSERT_DOUBLES_EQUAL(2 * split[i].Service, baseline[7].Service, baseline[7].Service * 0.02);
         }
+    }
+
+    Y_UNIT_TEST(TwoHalfVDisksPreserveControlLatencyAndService) {
+        CheckTwoHalfVDisks(TScheduler::EGateOrder::Deadline);
+    }
+
+    Y_UNIT_TEST(TwoHalfVDisksPreserveControlLatencyAndServiceInArrivalOrder) {
+        CheckTwoHalfVDisks(TScheduler::EGateOrder::Arrival);
     }
 }
 } // namespace NKikimr::NSchLab
