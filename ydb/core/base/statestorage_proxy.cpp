@@ -1396,6 +1396,7 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
         TAutoPtr<TEvStateStorage::TEvResolveReplicasList> reply(new TEvStateStorage::TEvResolveReplicasList());
         reply->ClusterStateGeneration = info->ClusterStateGeneration;
         reply->ClusterStateGuid = info->ClusterStateGuid;
+        reply->SchemeBoardReplicaGroup = info->SchemeBoardReplicaGroup;
         reply->ReplicaGroups.reserve(info->RingGroups.size());
         for (ui32 ringGroupIndex : xrange(info->RingGroups.size())) {
             if (info->RingGroups[ringGroupIndex].State == ERingGroupState::DISCONNECTED) {
