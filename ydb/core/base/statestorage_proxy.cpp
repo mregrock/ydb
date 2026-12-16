@@ -437,8 +437,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         if (!Info->RingGroups[RingGroupIndex].MinQuorum || ReplyStatus == TSelection::StatusOk || ReplyStatus == TSelection::StatusUnavailable) {
             return ReplyStatus;
         }
-        // A returning DC starts with empty replicas. MergeReply marks empty replies received
-        // before the first leader as outdated, so use the actual vote counts in either order.
+        // MergeReply marks empty replies received before the first leader as outdated.
         if (NoDataReplies >= Majority()) {
             return TSelection::StatusNoInfo;
         }
@@ -448,7 +447,6 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         if (!NoDataReplies) {
             return ReplyStatus;
         }
-        // A responsive quorum with split votes can start a new election once the lookup ends.
         return timedOut || AccountedReplicasCount() == Replicas ? TSelection::StatusOutdated : TSelection::StatusUnknown;
     }
 

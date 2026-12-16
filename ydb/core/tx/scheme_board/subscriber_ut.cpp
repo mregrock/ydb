@@ -753,7 +753,6 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             populate(0, 3, !exists);
             const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, pathId, 1));
             runtime.EnableScheduleForActor(subscriber, true);
-            // Exercise both a silent group and explicit unavailability while the sync is waiting.
             TBlockEvents<NInternalEvents::TEvNotify> notifications(runtime, [&](const auto& ev) {
                 return exists && ev->Recipient == subscriber;
             });
@@ -794,7 +793,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
                 UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
             };
             if (exists) {
-                joinStaleReplicas(false); // The two older replicas remain reachable throughout the failure.
+                joinStaleReplicas(false);
             }
             runtime.Send(replicas[0], edge, new TEvents::TEvPoisonPill());
             const auto lost = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
@@ -871,22 +870,21 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
                 expectDeletion(true);
                 delayed.Stop().Unblock();
                 expectDeletion(false);
-                // A fresh read still finds the deleted incarnation on just one replica.
                 confirmAbsence(2);
             } else {
                 delayed.Stop().Unblock();
                 runtime.SimulateSleep(TDuration::MilliSeconds(1));
                 confirmAbsence(2);
-                expectDeletion(false); // one positive and one negative response
+                expectDeletion(false);
             }
             expectDeletion(true);
             UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
             if (byPathId) {
-                return; // the new incarnation only shares a name with the original subscription
+                return;
             }
             runtime.Send(replicas[1], edge, GenerateUpdate(GenerateDescribe(path, recreated, 1)));
             if (order == EFirstRead::PositiveFirst) {
-                confirmAbsence(1); // check the remaining empty replica after resolving again
+                confirmAbsence(1);
             }
             UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
             runtime.Send(replicas[2], edge, GenerateUpdate(GenerateDescribe(path, recreated, 1)));
@@ -895,7 +893,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
         }
         delayed.Stop().Unblock();
         expectUpdate(first, 3);
-        confirmAbsence(1); // A late negative must not invalidate a live quorum.
+        confirmAbsence(1);
         UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyDelete>(runtime, false, edge), 0);
         ExpectSync(runtime, subscriber, edge, 1, false);
 
@@ -914,7 +912,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
         confirmAbsence(replacements); // the replacements have no tombstone
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
         ExpectSync(runtime, subscriber, edge, 2, true);
-        confirmAbsence(2); // a fresh quorum confirms that the last live incarnation is gone
+        confirmAbsence(2);
         expectDeletion(true);
         ExpectSync(runtime, subscriber, edge, 3, false);
         runtime.Send(replicas[1], edge, GenerateUpdate(GenerateDescribe(path, first, 2)));

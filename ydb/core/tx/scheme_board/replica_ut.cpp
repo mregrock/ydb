@@ -439,7 +439,6 @@ void TReplicaTest::DataCenterFailoverWaitsForPublisherSnapshot() {
     const auto replica = CreateReplica(*Context, info);
     const auto publisher = Context->AllocateEdgeActor();
     const auto reader = Context->AllocateEdgeActor();
-    // A migrated path keeps its original owner in the path id.
     const TPathId pathId(1, 123);
     constexpr ui64 owner = 42;
     Context->HandshakeReplica(replica, publisher, owner, 1);
@@ -512,7 +511,6 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
         return expectDescribe(path, tenant);
     };
 
-    // The global SchemeShard has committed, but only the tenant can resolve this name.
     Context->SubscribeReplica(replica, reader, existing, false, otherTenant);
     auto lookup = redirectToTenant(existing);
     checkSync(reader, existing, 1, true);
@@ -536,7 +534,6 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
 
     Context->SubscribeReplica(replica, reader, missing, false, otherTenant);
     lookup = redirectToTenant(missing);
-    // These subscribers arrived after Describe. Their negative answer must come from a fresh read.
     const auto secondReader = Context->AllocateEdgeActor();
     const auto thirdReader = Context->AllocateEdgeActor();
     const auto leavingReader = Context->AllocateEdgeActor();
@@ -570,7 +567,7 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     Context->UnsubscribeReplica(replica, secondReader, missing);
     Context->UnsubscribeReplica(replica, thirdReader, missing);
 
-    // A lookup by id already names its owner. The root hint cannot certify absence on the tenant's behalf.
+    // The root cannot confirm absence on behalf of the tenant.
     const TPathId tenantId(tenant, 124);
     Context->SubscribeReplica(replica, reader, tenantId, false, root);
     const auto byId = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);
@@ -582,7 +579,6 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     UNIT_ASSERT_VALUES_EQUAL(idRequest.GetPathId(), tenantId.LocalPathId);
     checkSync(reader, tenantId, 5, true);
 
-    // A reply from a cancelled lookup cannot complete a later subscription to the same path id.
     Context->UnsubscribeReplica(replica, reader, tenantId);
     Context->SubscribeReplica(replica, reader, tenantId, false, root);
     const auto retry = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);

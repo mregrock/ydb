@@ -595,7 +595,7 @@ struct TStateStorageInfo : public TThrRefBase {
         TBridgePileId BridgePileId;
         TVector<TRing> Rings;
         bool UseRingIndexForNodeSelection = false;
-        ui32 MinQuorum = 0; // May retain the previous quorum when a data center is excluded.
+        ui32 MinQuorum = 0;
 
         ui32 Quorum() const { return Max(MinQuorum, NToSelect / 2 + 1); }
 

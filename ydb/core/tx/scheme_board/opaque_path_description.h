@@ -34,7 +34,7 @@ struct TOpaquePathDescription {
     //  TEvDescribeSchemeResult.PathDescription.AbandonedTenantsSchemeShards
     TSet<ui64> PathAbandonedTenantsSchemeShards;
 
-    // At a replica, the SchemeShard that sent this description. A migrated path can retain another owner's PathId.
+    // A migrated path can retain a different SchemeShard's PathId.
     ui64 Publisher = 0;
 
     bool IsEmpty() const;

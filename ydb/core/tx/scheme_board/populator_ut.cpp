@@ -1367,7 +1367,6 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
                 }
                 ++index;
             }
-            // Both the populator and subscriber use the proxy in the surviving DC.
             runtime.Send(MakeStateStorageProxyID(), writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
             return info;
         };
@@ -1382,7 +1381,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         };
 
         const auto original = apply();
-        // Delay v2 to all three replicas in DC 0 and one in DC 1. The other five can acknowledge it.
+        // All five acknowledgements for v2 come from outside the surviving DC.
         const auto fourth = original->RingGroups.front().Rings[3].Replicas.front();
         THashSet<TActorId> laggingChildren;
         auto children = runtime.AddObserver<NInternalEvents::TEvRequestDescribe>([&](auto& ev) {
@@ -1414,7 +1413,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetVersion(), 2);
         runtime.WaitFor("four lagging v2 updates", [&] { return delayed.size() == 4; }, timeout);
 
-        // Lose the second DC before the intermediate six replicas receive a snapshot.
+        // Lose the second DC before the first snapshot completes.
         TBlockEvents<NInternalEvents::TEvRequestDescribe> snapshots(runtime);
         exclude("2");
         runtime.WaitFor("six new replicas requesting a snapshot", [&] { return snapshots.size() == 6; }, timeout);

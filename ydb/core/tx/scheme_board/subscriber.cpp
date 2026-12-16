@@ -816,7 +816,6 @@ class TSubscriber: public TMonitorableActor<TDerived> {
     }
 
     TMap<TActorId, TState>::const_iterator SelectConfirmedIncarnation() const {
-        // A majority in every group must also be a majority in the first one.
         THashMap<TPathId, ui32> votes;
         const auto& group = ProxyGroups.front();
         for (const auto& proxy : group.Proxies) {
@@ -920,7 +919,6 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         const bool collectResponses = SchemeBoardReplicaGroup || GetNotificationQuorum() != ENotificationQuorum::Ready;
         States[ev->Sender] = TState::FromNotify(notifyResponse);
         if (collectResponses) {
-            // Rotated groups can lose and regain a ready quorum as replicas finish populating or reconnect.
             Responses[ev->Sender] = std::move(notifyResponse);
             switch (GetNotificationQuorum()) {
             case ENotificationQuorum::Pending:
@@ -944,7 +942,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         });
         if ((wasAbsent || hasAbsence) && !newest->second.Deleted) {
             if (wasAbsent && StateChangedSinceResolve) {
-                // A delayed positive can belong to the incarnation whose deletion was just confirmed by name.
+                // A delayed reply may describe the deleted incarnation.
                 ReportUnavailable();
                 ResolveReplicas();
                 return;
@@ -967,19 +965,18 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             if (!UnavailableReported) {
                 return;
             }
-            // A restarted replica can confirm absence without retaining the original tombstone and its version.
+            // A restarted replica may have lost the tombstone.
             YDB_LOG_INFO("Restore last state",
                 {"owner", Owner},
                 {"state", *State});
         } else if (SchemeBoardReplicaGroup && State && !State->Deleted && newestState.IsConfirmedAbsence()) {
             if (StateChangedSinceResolve) {
-                // These negative replies may predate the live path we observed on a different replica.
-                // Fresh subscriptions ask the owning SchemeShard to confirm absence again.
+                // These replies may predate the last live version.
                 ReportUnavailable();
                 ResolveReplicas();
                 return;
             }
-            // Describe confirms absence by name without the PathId or the version of the dropped path.
+            // Describe by name omits the deleted PathId and version.
             State = State->Tombstone();
         } else if (!State) {
             YDB_LOG_NOTICE("Set up state",
@@ -1007,7 +1004,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 {"state", *State},
                 {"newestState", newestState});
             if (SchemeBoardReplicaGroup) {
-                // The ready replicas are all behind the last state observed by this subscriber.
+                // The ready quorum may lag behind this subscriber.
                 ReportUnavailable();
             }
             return;
@@ -1050,7 +1047,6 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         EnqueueSyncRequest(ev);
 
         if (UnavailableReported) {
-            // A reachable quorum may still be behind the last version delivered to the owner.
             return ReportUnavailable();
         }
         if (PendingSync) {

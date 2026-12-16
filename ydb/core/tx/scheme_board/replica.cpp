@@ -553,10 +553,9 @@ private:
         if (!Info || !Info->SchemeBoardReplicaGroup) {
             return true;
         }
-        // A new group has no prior schema. Wait for the publisher's full snapshot before counting this replica.
-        // With no matching path, only the subscriber's authoritative SchemeShard can certify absence.
+        // Only the owning SchemeShard can confirm absence.
         if (type == SUBSCRIPTION_BY_PATH && desc && desc->IsAllocatedTenantStub()) {
-            return false; // The tenant SchemeShard publishes the database root selected by name.
+            return false; // The tenant SchemeShard owns the root by name.
         }
         const ui64 publisher = desc ? desc->GetPublisher() : 0;
         return IsPopulatorCommited(publisher ? publisher : domainOwnerId);
@@ -609,7 +608,7 @@ private:
         if (!desc) {
             if (createIfNotExists) {
                 desc = &UpsertDescription(pathId);
-                desc->Clear(publisher); // mark as deleted
+                desc->Clear(publisher);
             }
 
             return;
@@ -739,7 +738,6 @@ private:
             }
             constexpr auto type = std::is_same_v<TPath, TString> ? SUBSCRIPTION_BY_PATH : SUBSCRIPTION_BY_PATH_ID;
             if (needNotify && !CanServeSubscription(desc, domainOwnerId, type)) {
-                // SubscriberProxy reports unavailability and retries a fresh subscription with backoff.
                 Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
                 return;
             }
@@ -771,8 +769,7 @@ private:
                 return;
             }
             auto& batches = AbsenceBatches[key];
-            // A subscriber arriving after Describe was sent needs a fresh read. Collect all such
-            // subscribers in one batch while the first read follows any SchemeShard redirects.
+            // Subscribers that arrived after Describe need a fresh read.
             const bool start = !batches.Active;
             ui64& cookie = start ? batches.Active : batches.Pending;
             const ui64 waiterCookie = ++LastAbsenceCookie;
@@ -805,7 +802,7 @@ private:
     }
 
     using TSubscriptionPath = std::variant<TString, TPathId>;
-    using TAbsenceKey = std::pair<TSubscriptionPath, ui64>; // path and initial SchemeShard
+    using TAbsenceKey = std::pair<TSubscriptionPath, ui64>;
     struct TAbsenceBatches {
         ui64 Active = 0;
         ui64 Pending = 0;
@@ -834,7 +831,6 @@ private:
         options->SetReturnPartitioningInfo(false);
         options->SetReturnPartitionConfig(false);
         options->SetReturnRangeKey(false);
-        // No per-tablet pipe subscription is needed: a lost request expires at the original deadline.
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(request.Release(), owner, false), 0, cookie);
     }
 
@@ -848,7 +844,7 @@ private:
         const auto& path = check.Key.first;
         const ui64 owner = check.Owners.back();
         auto* desc = std::visit([&](const auto& key) { return Descriptions.FindPtr(key); }, path);
-        // A publication or a new publisher may have appeared while Describe was in flight.
+        // A publication may have arrived while Describe was in flight.
         const bool confirmed = absent && desc && !desc->GetPublisher() && IsPopulatorCommited(owner);
         for (const auto& [subscriber, waiterCookie] : check.Waiters) {
             PendingSessionSubscriptions.erase(waiterCookie);
@@ -1078,7 +1074,6 @@ private:
         TOpaquePathDescription pathDescription = ev->Get()->ExtractPathDescription();
         pathDescription.Publisher = ev->Get()->GetRecord().GetOwner();
         if (Info && Info->SchemeBoardReplicaGroup && pathId == pathDescription.SubdomainPathId) {
-            // Only a domain root can be a parent SchemeShard stub. Decode its routing metadata once per update.
             google::protobuf::Arena arena;
             const auto* body = DeserializeDescribeSchemeResult(pathDescription.DescribeSchemeResultSerialized, &arena);
             const auto& description = body->GetPathDescription();
