@@ -470,9 +470,6 @@ message TEvNodeConfigInvokeOnRoot {
         bool SkipBscValidation = 1;
     }
 
-    reserved 34;
-    reserved "ApplyDataCenterStates";
-
     oneof Request {
         TUpdateConfig UpdateConfig = 1;
         TQueryConfig QueryConfig = 2;
@@ -504,7 +501,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryPileConnectivity QueryPileConnectivity = 31;
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
-        TChangeDataCenterState ChangeDataCenterState = 35;
+        TChangeDataCenterState ChangeDataCenterState = 34;
     }
 }
 
