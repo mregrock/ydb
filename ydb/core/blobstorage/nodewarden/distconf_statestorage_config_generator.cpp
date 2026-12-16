@@ -72,7 +72,7 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config,
             std::initializer_list<TIntrusivePtr<TStateStorageInfo>> infos) {
-        if (!config.GetDataCenterQuorumEnabled()) {
+        if (!HasExcludedDataCenters(config)) {
             return {};
         }
         THashMap<ui32, TString> dcByNode;

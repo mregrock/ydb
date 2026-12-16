@@ -846,7 +846,7 @@ namespace NKikimr::NStorage {
         void CheckForConfigUpdate();
 
         static std::optional<TString> PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig& parent, bool mindPrev);
+            const NKikimrBlobStorage::TStorageConfig& parent);
         static std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
             const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
@@ -1352,6 +1352,8 @@ namespace NKikimr::NStorage {
     void ResetStaticGroupPileParts(NKikimrBlobStorage::TStorageConfig *config, const std::vector<TBridgePileId>& pileIds,
         ui64 becameUnsyncedGeneration);
 
+    bool HasExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config);
+    std::set<TString> GetExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config);
     ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed);
 
     // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.

@@ -1373,7 +1373,6 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         };
         auto exclude = [&](const char* dc) {
             auto next = config;
-            next.SetDataCenterQuorumEnabled(true);
             auto* state = next.MutableDataCenterStates()->AddDataCenter();
             state->SetName(dc);
             state->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);

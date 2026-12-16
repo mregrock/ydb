@@ -196,9 +196,7 @@ namespace NKikimr::NStorage {
     }
 
     ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed) {
-        if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled() ||
-                (current.GetDataCenterQuorumEnabled() &&
-                    ParseDataCenterStates(current.GetDataCenterStates()) != ParseDataCenterStates(proposed.GetDataCenterStates()))) {
+        if (GetExcludedDataCenters(current) != GetExcludedDataCenters(proposed)) {
             return Max<ui64>(1, current.GetSchemeBoardReplicaGroup()) + 1;
         }
         return current.GetSchemeBoardReplicaGroup();
@@ -231,10 +229,15 @@ namespace NKikimr::NStorage {
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
         }
-        if (proposed.GetSchemeBoardReplicaGroup() != ExpectedSchemeBoardReplicaGroup(current, proposed)) {
-            return "Incorrect SchemeBoard replica group for the data center quorum transition";
-        }
-        if (current.GetDataCenterQuorumEnabled() || proposed.GetDataCenterQuorumEnabled()) {
+        if (HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed)) {
+            auto smaller = GetExcludedDataCenters(current);
+            auto larger = GetExcludedDataCenters(proposed);
+            if (smaller.size() > larger.size()) {
+                smaller.swap(larger);
+            }
+            if (larger.size() > smaller.size() + 1 || !std::ranges::includes(larger, smaller)) {
+                return "Only one data center may change availability at a time";
+            }
             const auto equals = google::protobuf::util::MessageDifferencer::Equals;
             if (!equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
                     || !equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
@@ -251,16 +254,8 @@ namespace NKikimr::NStorage {
                 }
             }
         }
-        if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled()) {
-            const auto excluded = std::ranges::count_if(proposed.GetDataCenterStates().GetDataCenter(), [](const auto& dc) {
-                return dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
-            });
-            if (proposed.GetDataCenterQuorumEnabled() && excluded != 1) {
-                return "DC quorum must be activated with exactly one excluded data center";
-            }
-            if (!proposed.GetDataCenterQuorumEnabled() && excluded) {
-                return "DC quorum policy cannot be removed while a data center is excluded";
-            }
+        if (proposed.GetSchemeBoardReplicaGroup() != ExpectedSchemeBoardReplicaGroup(current, proposed)) {
+            return "Incorrect SchemeBoard replica group for the data center quorum transition";
         }
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
@@ -599,20 +594,6 @@ namespace NKikimr::NStorage {
         if (config.GetSchemeBoardReplicaGroup() == 1) {
             return "The original SchemeBoard replica group must use the default identifier";
         }
-        if (config.GetDataCenterQuorumEnabled()) {
-            if (IsVotingConfig(config)) {
-                return "Data center failover is not supported with configuration voting";
-            }
-            if (!config.GetSelfManagementConfig().GetEnabled()) {
-                return "Cannot disable distconf self-management during data center failover";
-            }
-            if (!config.HasDataCenterStates() || config.HasClusterState()) {
-                return "Invalid data center quorum policy";
-            }
-            if (auto error = ValidateDataCenterStateStorage(config)) {
-                return error;
-            }
-        }
         if (config.HasDataCenterStates()) {
             if (auto states = ParseDataCenterStates(config.GetDataCenterStates()); !states) {
                 return states.error();
@@ -624,6 +605,20 @@ namespace NKikimr::NStorage {
                 }
             } catch (const yexception& error) {
                 return error.what();
+            }
+        }
+        if (HasExcludedDataCenters(config)) {
+            if (IsVotingConfig(config)) {
+                return "Data center failover is not supported with configuration voting";
+            }
+            if (!config.GetSelfManagementConfig().GetEnabled()) {
+                return "Cannot disable distconf self-management during data center failover";
+            }
+            if (config.HasClusterState()) {
+                return "Invalid data center quorum policy";
+            }
+            if (auto error = ValidateDataCenterStateStorage(config)) {
+                return error;
             }
         }
         if (config.HasClusterState()) {
