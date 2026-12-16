@@ -498,7 +498,6 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
     }
 
     Y_UNIT_TEST(DataCenterQuorumMixedRepliesAllowLeaderRecovery) {
-        // A 1+1+1 layout retains two votes after the first exclusion, even though 2/2 is also a simple majority.
         for (const auto& [size, quorum, known] : {std::tuple{2u, 2u, 1u}, std::tuple{6u, 5u, 3u}, std::tuple{6u, 5u, 4u}}) {
             for (bool emptyFirst : {false, true}) {
                 auto f = TLookupFixture::ForLayout(size, quorum);

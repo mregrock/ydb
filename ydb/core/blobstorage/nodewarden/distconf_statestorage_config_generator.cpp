@@ -42,8 +42,7 @@ namespace NKikimr::NStorage {
                 return "DC failover requires State Storage to select all rings, distributed equally among three data centers";
             }
 
-            // In a 3+3+3 layout the two-DC quorum remains 5, so every completed write includes at
-            // least two replicas in each live DC. A subsequent 2-of-3 solo quorum intersects it.
+            // In a 3+3+3 layout, 5 of 6 guarantees a majority in each remaining DC.
             if (activeDcs == 2) {
                 group.MinQuorum = group.Quorum();
             }
@@ -61,7 +60,6 @@ namespace NKikimr::NStorage {
             }
             group.Rings = std::move(retained);
             group.NToSelect = group.Rings.size();
-            // With equal-sized DCs, reaching the original majority in two DCs also requires a majority in each.
             if (enabled < group.Quorum()) {
                 return TStringBuilder() << "State Storage has " << enabled << " enabled rings in the remaining data centers, but needs "
                     << group.Quorum() << " for quorum";
@@ -82,7 +80,6 @@ namespace NKikimr::NStorage {
             dcByNode.emplace(node.GetNodeId(), dc);
             activeDataCenters.insert(dc);
         }
-        // ChangeDataCenterState counts all static nodes, including nodes without a config drive.
         if (activeDataCenters.size() != 3 || activeDataCenters.contains(TString())) {
             return "DC failover requires exactly three named data centers for static nodes";
         }
