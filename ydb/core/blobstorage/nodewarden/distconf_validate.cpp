@@ -196,7 +196,7 @@ namespace NKikimr::NStorage {
     }
 
     ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed) {
-        if (GetExcludedDataCenters(current) != GetExcludedDataCenters(proposed)) {
+        if (ClassifyDataCenterTransition(current, proposed) != EDataCenterTransition::Unchanged) {
             return Max<ui64>(1, current.GetSchemeBoardReplicaGroup()) + 1;
         }
         return current.GetSchemeBoardReplicaGroup();
@@ -230,12 +230,7 @@ namespace NKikimr::NStorage {
             return "DC state snapshot cannot be removed";
         }
         if (HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed)) {
-            auto smaller = GetExcludedDataCenters(current);
-            auto larger = GetExcludedDataCenters(proposed);
-            if (smaller.size() > larger.size()) {
-                smaller.swap(larger);
-            }
-            if (larger.size() > smaller.size() + 1 || !std::ranges::includes(larger, smaller)) {
+            if (ClassifyDataCenterTransition(current, proposed) == EDataCenterTransition::Invalid) {
                 return "Only one data center may change availability at a time";
             }
             const auto equals = google::protobuf::util::MessageDifferencer::Equals;
