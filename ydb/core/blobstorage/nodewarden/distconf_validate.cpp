@@ -229,7 +229,8 @@ namespace NKikimr::NStorage {
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
         }
-        if (HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed)) {
+        const bool dcFailover = HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed);
+        if (dcFailover) {
             if (ClassifyDataCenterTransition(current, proposed) == EDataCenterTransition::Invalid) {
                 return "Only one data center may change availability at a time";
             }
@@ -238,15 +239,6 @@ namespace NKikimr::NStorage {
                     || !equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
                     || !equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
                 return "Cannot replace State Storage rings during data center failover";
-            }
-            THashMap<ui32, TString> dcByNode;
-            for (const auto& node : current.GetAllNodes()) {
-                dcByNode.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
-            }
-            for (const auto& node : proposed.GetAllNodes()) {
-                if (const auto *dc = dcByNode.FindPtr(node.GetNodeId()); dc && *dc != node.GetLocation().GetDataCenter()) {
-                    return "Cannot move a node between data centers during data center failover";
-                }
             }
         }
         if (proposed.GetSchemeBoardReplicaGroup() != ExpectedSchemeBoardReplicaGroup(current, proposed)) {
@@ -273,18 +265,23 @@ namespace NKikimr::NStorage {
             return "bridge feature level can't be lowered once local lease confirmation has been enabled";
         }
 
-        THashMap<ui32, std::tuple<TString, ui16>> currentNodeMap;
+        THashMap<ui32, const NKikimrBlobStorage::TNodeIdentifier*> currentNodeMap;
         for (const auto& node : current.GetAllNodes()) {
-            if (const auto [_, inserted] = currentNodeMap.try_emplace(node.GetNodeId(), node.GetHost(), node.GetPort()); !inserted) {
+            if (const auto [_, inserted] = currentNodeMap.try_emplace(node.GetNodeId(), &node); !inserted) {
                 return "duplicate NodeId in current config";
             }
         }
 
         THashSet<ui32> invalidatedNodeIds;
         for (const auto& node : proposed.GetAllNodes()) {
-            if (const auto it = currentNodeMap.find(node.GetNodeId()); it != currentNodeMap.end() &&
-                    it->second != std::make_tuple(node.GetHost(), node.GetPort())) {
-                invalidatedNodeIds.insert(node.GetNodeId());
+            if (const auto it = currentNodeMap.find(node.GetNodeId()); it != currentNodeMap.end()) {
+                const auto& previous = *it->second;
+                if (dcFailover && previous.GetLocation().GetDataCenter() != node.GetLocation().GetDataCenter()) {
+                    return "Cannot move a node between data centers during data center failover";
+                }
+                if (previous.GetHost() != node.GetHost() || previous.GetPort() != node.GetPort()) {
+                    invalidatedNodeIds.insert(node.GetNodeId());
+                }
             }
         }
 
@@ -590,12 +587,13 @@ namespace NKikimr::NStorage {
             return "The original SchemeBoard replica group must use the default identifier";
         }
         if (config.HasDataCenterStates()) {
-            if (auto states = ParseDataCenterStates(config.GetDataCenterStates()); !states) {
+            const auto states = ParseDataCenterStates(config.GetDataCenterStates());
+            if (!states) {
                 return states.error();
             }
             auto normalized = config;
             try {
-                if (ApplyStaticDataCenterStates(&normalized, config.GetDataCenterStates())) {
+                if (ApplyStaticDataCenterStates(&normalized, *states, *states)) {
                     return "Static group roles do not match authoritative DC states";
                 }
             } catch (const yexception& error) {

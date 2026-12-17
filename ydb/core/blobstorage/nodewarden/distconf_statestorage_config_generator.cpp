@@ -15,8 +15,13 @@ namespace NKikimr::NStorage {
     namespace {
         std::optional<TString> ApplyDataCenterRingGroup(TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode,
                 const THashSet<TString>& activeDataCenters) {
-            THashMap<TString, ui32> ringsPerDc;
+            struct TRingCounts {
+                ui32 Total = 0;
+                ui32 Enabled = 0;
+            };
+            THashMap<TString, TRingCounts> ringsPerDc;
             TVector<TString> ringDcs;
+            ui32 enabled = 0;
             for (const auto& ring : group.Rings) {
                 TString dc;
                 for (const auto& replica : ring.Replicas) {
@@ -29,29 +34,38 @@ namespace NKikimr::NStorage {
                     }
                     dc = *location;
                 }
-                ++ringsPerDc[dc];
+                auto& counts = ringsPerDc[dc];
                 ringDcs.emplace_back(std::move(dc));
+                ++counts.Total;
+                if (!ring.IsDisabled) {
+                    ++counts.Enabled;
+                    ++enabled;
+                }
             }
 
-            const size_t activeDcs = std::ranges::count_if(ringsPerDc, [&](const auto& item) { return activeDataCenters.contains(item.first); });
-            if (activeDcs != activeDataCenters.size()) {
-                return "DC failover requires State Storage rings in every remaining data center";
-            }
-            if (!activeDcs || ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
-                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second * 3 == group.Rings.size(); })) {
+            if (ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
+                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second.Total * 3 == group.Rings.size(); })) {
                 return "DC failover requires State Storage to select all rings, distributed equally among three data centers";
             }
 
-            // In a 3+3+3 layout, 5 of 6 guarantees a majority in each remaining DC.
-            if (activeDcs == 2) {
-                group.MinQuorum = group.Quorum();
+            // Rings are frozen during failover. Either DC may return first, and a quorum in every
+            // pair also guarantees a local majority in each equally sized DC.
+            const ui32 quorum = group.Quorum();
+            for (const auto& [dc, counts] : ringsPerDc) {
+                const ui32 votes = enabled - counts.Enabled;
+                if (votes < quorum) {
+                    return TStringBuilder() << "Only " << votes << " enabled ring" << (votes == 1 ? "" : "s")
+                        << " outside " << dc << ", need " << quorum << " for quorum";
+                }
+            }
+
+            if (activeDataCenters.size() == 2) {
+                group.MinQuorum = quorum;
             }
             TVector<TStateStorageInfo::TRing> retained;
-            ui32 enabled = 0;
             for (size_t idx : xrange(group.Rings.size())) {
                 if (activeDataCenters.contains(ringDcs[idx])) {
                     auto& ring = group.Rings[idx];
-                    enabled += !ring.IsDisabled;
                     if (group.UseRingIndexForNodeSelection && ring.Replicas.size() > 1) {
                         ring.SelectionIndex = idx;
                     }
@@ -60,10 +74,6 @@ namespace NKikimr::NStorage {
             }
             group.Rings = std::move(retained);
             group.NToSelect = group.Rings.size();
-            if (enabled < group.Quorum()) {
-                return TStringBuilder() << "State Storage has " << enabled << " enabled rings in the remaining data centers, but needs "
-                    << group.Quorum() << " for quorum";
-            }
             return {};
         }
     }
@@ -88,7 +98,7 @@ namespace NKikimr::NStorage {
                 return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
             }
         }
-        if (activeDataCenters.empty() || activeDataCenters.size() == 3) {
+        if (activeDataCenters.empty()) {
             return "DC failover requires one or two active data centers";
         }
         for (const auto& info : infos) {
@@ -102,13 +112,20 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
-        for (const auto* ss : {&config.GetStateStorageConfig(), &config.GetStateStorageBoardConfig(), &config.GetSchemeBoardConfig()}) {
-            if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *ss)) {
+        if (!HasExcludedDataCenters(config)) {
+            return {};
+        }
+        for (const auto& [name, ss] : {std::pair{"StateStorage", &config.GetStateStorageConfig()},
+                                      std::pair{"StateStorageBoard", &config.GetStateStorageBoardConfig()},
+                                      std::pair{"SchemeBoard", &config.GetSchemeBoardConfig()}}) {
+            if (auto error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
                 return error;
             }
+            if (auto error = ApplyDataCenterStateStorage(config, {BuildStateStorageInfo(*ss)})) {
+                return TStringBuilder() << name << ": " << *error;
+            }
         }
-        return ApplyDataCenterStateStorage(config, {BuildStateStorageInfo(config.GetStateStorageConfig()),
-            BuildStateStorageBoardInfo(config.GetStateStorageBoardConfig()), BuildSchemeBoardInfo(config.GetSchemeBoardConfig())});
+        return {};
     }
 
     constexpr ui32 defaultReplicasSpecificVolume = 200;
