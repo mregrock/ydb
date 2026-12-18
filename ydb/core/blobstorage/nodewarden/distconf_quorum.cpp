@@ -34,8 +34,8 @@ namespace NKikimr::NStorage {
 
     EDataCenterTransition ClassifyDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
-        const auto before = GetExcludedDataCenters(current);
-        const auto after = GetExcludedDataCenters(proposed);
+        std::set<TString> before = GetExcludedDataCenters(current);
+        std::set<TString> after = GetExcludedDataCenters(proposed);
         if (before.size() > 2 || after.size() > 2) {
             return EDataCenterTransition::Invalid;
         }
@@ -114,6 +114,10 @@ namespace NKikimr::NStorage {
             && TNodeIdentifier(lhs.GetNodeId()) == TNodeIdentifier(rhs.GetNodeId());
     }
 
+    bool SameConfigVoters(const NKikimrBlobStorage::TConfigVoters& lhs, const NKikimrBlobStorage::TConfigVoters& rhs) {
+        return std::ranges::is_permutation(lhs.GetDisks(), rhs.GetDisks(), SameConfigVoter);
+    }
+
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
             IOutputStream *out) {
         const size_t count = std::ranges::count_if(voters.GetDisks(), [&](const auto& voter) {
@@ -126,9 +130,9 @@ namespace NKikimr::NStorage {
         return majority;
     }
 
-    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> disks,
-            const TNodeWardenConfig& nwConfig, IOutputStream *out) {
-        return HasVoterMajority(GetConfigVoters(config), disks, out)
+    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TConfigVoters& voters,
+            std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out) {
+        return HasVoterMajority(voters, disks, out)
             && HasStorageQuorum(config, disks, TBridgePileId(), nwConfig, false, out, "commit").value_or(false);
     }
 
@@ -160,7 +164,7 @@ namespace NKikimr::NStorage {
                 disks.emplace_back(nodeId, drive.GetPath(), std::nullopt /*guid*/);
             }
         });
-        const auto storage = HasStorageQuorum(config, disks, singleBridgePileId, nwConfig, true, out, "config");
+        std::optional<bool> storage = HasStorageQuorum(config, disks, singleBridgePileId, nwConfig, true, out, "config");
         if (allowConfigQuorum && !UsesDataCenterQuorum(config) && storage) {
             return *storage;
         }
@@ -196,7 +200,7 @@ namespace NKikimr::NStorage {
         const auto registry = config.HasClusterState()
             ? GetPileRegistry(config, nwConfig.BridgeConfig.get())
             : std::nullopt;
-        const auto excluded = UsesDataCenterQuorum(config) ? GetExcludedDataCenters(config) : std::set<TString>{};
+        std::set<TString> excluded = UsesDataCenterQuorum(config) ? GetExcludedDataCenters(config) : std::set<TString>{};
 
         THashMap<std::tuple<size_t, TString>, size_t> cellIndexes; // (pile index, datacenter) -> cell index
         EnumerateConfigDrives(config, 0, [&](const NKikimrBlobStorage::TNodeIdentifier& node, const auto& drive) {
@@ -417,7 +421,7 @@ namespace NKikimr::NStorage {
             }
             const bool hasOwnVDisks = !info->IsBridged() || info->IsInlinePile(); // bridge proxy group doesn't have them
             if (hasOwnVDisks) {
-                const bool quorum = UsesDataCenterQuorum(config)
+                bool quorum = UsesDataCenterQuorum(config)
                     ? info->CheckQuorumForConfiguredGroup(group.Confirmed)
                     : TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(group.Confirmed);
                 if (!quorum) {
@@ -518,14 +522,16 @@ namespace NKikimr::NStorage {
         }
         const TConfig& checkpoint = *checkpoints.rbegin()->second;
         const TStorageConfigMeta head(checkpoint);
-        if (head != baseMeta && (base.GetGeneration() >= head.GetGeneration() || !UsesConfigBallot(checkpoint)
+        const auto voters = GetConfigVoters(checkpoint);
+        const bool replayBase = base.GetGeneration() > head.GetGeneration();
+        if (head != baseMeta && (base.GetGeneration() == head.GetGeneration() || !UsesConfigBallot(checkpoint)
+                || (replayBase && !SameConfigVoters(initial, voters))
                 || checkpoint.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || checkpoint.GetClusterUUID() != base.GetClusterUUID()
                 || ValidateConfig(checkpoint))) {
             return {.Error = "Prepared checkpoint conflicts with the active configuration"};
         }
-        const auto voters = GetConfigVoters(checkpoint);
         if (!HasVoterMajority(voters, promises)) {
-            if (head != baseMeta && voters.DisksSize()) {
+            if (head.GetGeneration() > base.GetGeneration() && voters.DisksSize()) {
                 return {.Checkpoint = std::make_shared<const TConfig>(checkpoint), .RetryPrepare = true};
             }
             return {.Error = "No quorum for prepare"};
@@ -556,8 +562,12 @@ namespace NKikimr::NStorage {
                 return {.Error = "Different configurations accepted in the same ballot"};
             }
         }
+        const auto* selected = accepted.empty() ? nullptr : accepted.rbegin()->second;
+        if (replayBase && (!selected || TStorageConfigMeta(*selected) != baseMeta)) {
+            return {.Error = "Prepared votes do not confirm the active configuration"};
+        }
         return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
-            .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
+            .Accepted = selected ? std::make_shared<const TConfig>(*selected) : nullptr,
             .NeedsCheckpointSync = oldestReported < checkpoint.GetGeneration(),
             .CheckpointPublished = publishedLocally || HasVoterMajority(voters, publishedPromises)};
     }

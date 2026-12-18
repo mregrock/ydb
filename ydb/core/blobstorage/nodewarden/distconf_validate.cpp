@@ -222,19 +222,24 @@ namespace NKikimr::NStorage {
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
         }
-        const bool dcFailover = HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed);
+        bool dcFailover = HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed);
         if (dcFailover) {
             if (ClassifyDataCenterTransition(current, proposed) == EDataCenterTransition::Invalid) {
                 return "Only one data center may change availability at a time";
             }
-            const auto equals = google::protobuf::util::MessageDifferencer::Equals;
-            if (!equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
-                    || !equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
-                    || !equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
+            using google::protobuf::util::MessageDifferencer;
+            if (!MessageDifferencer::Equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
+                    || !MessageDifferencer::Equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
+                    || !MessageDifferencer::Equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
                 return "Cannot replace State Storage rings during data center failover";
             }
         }
         if (auto error = ValidateConfig(proposed)) {
+            return TStringBuilder() << "proposed config validation failed: " << *error;
+        }
+        // Every proposition passes here, including a direct UpdateConfig that never consults BSC.
+        if (auto error = ValidateProposedStoragePoolPileOverrides(proposed.GetBlobStorageConfig(),
+                &current.GetBlobStorageConfig())) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
         }
         if (current.GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
@@ -257,15 +262,15 @@ namespace NKikimr::NStorage {
 
         THashMap<ui32, const NKikimrBlobStorage::TNodeIdentifier*> currentNodeMap;
         for (const auto& node : current.GetAllNodes()) {
-            if (const auto [_, inserted] = currentNodeMap.try_emplace(node.GetNodeId(), &node); !inserted) {
+            if (!currentNodeMap.try_emplace(node.GetNodeId(), &node).second) {
                 return "duplicate NodeId in current config";
             }
         }
 
         THashSet<ui32> invalidatedNodeIds;
         for (const auto& node : proposed.GetAllNodes()) {
-            if (const auto it = currentNodeMap.find(node.GetNodeId()); it != currentNodeMap.end()) {
-                const auto& previous = *it->second;
+            if (auto it = currentNodeMap.find(node.GetNodeId()); it != currentNodeMap.end()) {
+                const NKikimrBlobStorage::TNodeIdentifier& previous = *it->second;
                 if (dcFailover && previous.GetLocation().GetDataCenter() != node.GetLocation().GetDataCenter()) {
                     return "Cannot move a node between data centers during data center failover";
                 }
@@ -574,7 +579,7 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (config.HasDataCenterStates()) {
-            const auto states = ParseDataCenterStates(config.GetDataCenterStates());
+            std::expected<TDataCenterStates, TString> states = ParseDataCenterStates(config.GetDataCenterStates());
             if (!states) {
                 return states.error();
             }
@@ -594,7 +599,7 @@ namespace NKikimr::NStorage {
             if (config.HasClusterState()) {
                 return "Invalid data center quorum policy";
             }
-            if (auto error = ValidateDataCenterStateStorage(config)) {
+            if (std::optional<TString> error = ValidateDataCenterStateStorage(config)) {
                 return error;
             }
         }

@@ -180,7 +180,11 @@ namespace NKikimr::NStorage {
                 throw TExNoQuorum() << prepared.Error;
             }
             const auto checkpoint = prepared.Checkpoint;
-            if (!checkpoint || Self->IsBelowKnownAppliedConfig(*checkpoint)) {
+            const auto behind = [this](const TPrepareConfigResult& prepared) {
+                return Self->IsBelowKnownAppliedConfig(*prepared.Checkpoint) && (!prepared.Accepted
+                    || Self->KnownAppliedConfigConflicting || TStorageConfigMeta(*prepared.Accepted) != Self->KnownAppliedConfig);
+            };
+            if (!checkpoint || behind(prepared)) {
                 throw TExRace() << "Prepared checkpoint is behind the published configuration";
             }
             if (prepared.RetryPrepare && !retryHigher) {
@@ -202,10 +206,10 @@ namespace NKikimr::NStorage {
             *request->MutableConfig() = *checkpoint;
             request->SetCommit(true);
             request->SetSupportsDataCenterQuorum(true);
-            IssueScatterTask(std::move(commit), [this, current, ballot, usePublishedBase, prepared = std::move(prepared)](TEvGather *res) {
+            IssueScatterTask(std::move(commit), [this, current, ballot, usePublishedBase, behind, prepared = std::move(prepared)](TEvGather *res) {
                 const auto& checkpoint = prepared.Checkpoint;
                 const auto& response = res->GetProposeStorageConfig();
-                if (!current() || !res->HasProposeStorageConfig() || Self->IsBelowKnownAppliedConfig(*checkpoint)
+                if (!current() || !res->HasProposeStorageConfig() || behind(prepared)
                         || !Self->CheckProposalResponse(response, *checkpoint, &ballot)) {
                     throw TExRace() << "Configuration changed during ballot recovery";
                 }
@@ -215,8 +219,8 @@ namespace NKikimr::NStorage {
                 if (usePublishedBase) {
                     return CompletePrepare(ballot, *checkpoint);
                 }
-                auto acks = Self->GetProposalAcks(response, *checkpoint, true);
-                if (acks.empty() || !HasCommitQuorum(*checkpoint, acks, *Self->Cfg)) {
+                std::vector<TSuccessfulDisk> acks = Self->GetProposalAcks(response, *checkpoint, true);
+                if (acks.empty() || !HasCommitQuorum(*checkpoint, GetConfigVoters(*checkpoint), acks, *Self->Cfg)) {
                     throw TExNoQuorum() << "No quorum for the recovered checkpoint";
                 }
                 if (prepared.RetryPrepare) {
@@ -917,8 +921,8 @@ namespace NKikimr::NStorage {
         if (msg.ErrorReason) {
             const bool voting = Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig);
             const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-            const bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
-            const auto status = (voting || failover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
+            TResult::EStatus status = (voting || failover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
         } else if (PropositionMode == EPropositionMode::Recovery && msg.BallotCommitted) {
             PropositionMode = EPropositionMode::Normal;
@@ -1452,12 +1456,12 @@ namespace NKikimr::NStorage {
         if (group) {
             group->ActorId = actorId;
         }
-        const TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
+        TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
         const bool start = !deferExecution && queue.empty();
         auto pos = queue.end();
         if (operation.IsFailover() && !queue.empty()) {
             pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
-                [](const auto& item) { return !item.IsFailover(); });
+                [](const TInvokeOperation& item) { return !item.IsFailover(); });
         }
         queue.insert(pos, operation);
         if (start) {
