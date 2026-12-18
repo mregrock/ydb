@@ -153,6 +153,7 @@ struct TEvStateStorage::TEvResolveReplicasList : public TEventLocal<TEvResolveRe
         TVector<TActorId> Replicas;
         bool WriteOnly;
         ERingGroupState State;
+        ui32 Quorum = 0;
 
         TString ToString() const {
             TStringStream str;
